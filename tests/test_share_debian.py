@@ -383,6 +383,92 @@ class ShareDebianTest(unittest.TestCase):
         self.zones(wg={"interfaces": ["wg0"], "ports": ["445/tcp"], "sources": ["10.77.0.0/25"]})   # inside: fine
         self.assertIn("rc=0", self.fn("chk_firewall; echo rc=$?"))
 
+    def test_pods_bound_by_source_are_named_and_kept_out_by_smbd(self):
+        # microk8s's shape: trusted accepts everything from its interface and from the pods' and
+        # services' networks, which reach the host on interfaces of their own
+        self.zones(trusted={"target": "ACCEPT", "interfaces": ["vxlan.calico"],
+                            "sources": ["10.1.0.0/16", "10.152.183.0/24"]})
+        lists = "chk_unit() { :; }; chk_conf() { :; }; "                    # smbd's own lists in place
+        out = self.fn(lists + "chk_firewall; echo rc=$?")
+        self.assertIn("rc=2", out)
+        self.assertIn("accepts everything from 10.1.0.0/16,10.152.183.0/24", out)
+        with open(self.cfg, "a") as f:
+            f.write('accept_sources_allowed = ["10.1.0.0/16", "10.152.183.0/24"]\n')
+        out = self.fn(lists + "chk_firewall; echo rc=$?")
+        self.assertIn("rc=0", out)
+        self.assertIn("zone trusted lets in 10.1.0.0/16,10.152.183.0/24: share.accept_sources_allowed", out)
+        for name, stubs in (("the conf item not done", ""),                  # the fixture's: no smb.conf yet
+                            ("the unit item not done", "chk_unit() { return 1; }; chk_conf() { :; }; "),
+                            ("the conf item changed", "chk_unit() { :; }; chk_conf() { return 1; }; ")):
+            with self.subTest(name):
+                out = self.fn(stubs + "chk_firewall; echo rc=$?")
+                self.assertIn("rc=2", out)
+                self.assertIn("left to smbd's own address lists, which aren't in place yet", out)
+        self.zones(trusted={"target": "ACCEPT", "interfaces": [], "sources": ["10.77.0.0/25"]})   # the tunnel: no note
+        out = self.fn(lists + "chk_firewall; echo rc=$?")
+        self.assertIn("rc=0", out)
+        self.assertNotIn("lets in", out)
+        for name, sources, why in (
+                ("partly outside the list", ["10.0.0.0/8"], "accepts everything from 10.0.0.0/8"),
+                ("one of two outside", ["10.1.0.0/16", "192.168.1.0/24"], "accepts everything from 10.1.0.0/16,192.168.1.0/24"),
+                ("IPv6 against IPv4 networks", ["fd00::/64"], "accepts everything from fd00::/64"),
+                ("not a network", ["pods"], "zone trusted: pods is not a network")):
+            with self.subTest(name):
+                self.zones(trusted={"target": "ACCEPT", "interfaces": ["vxlan.calico"], "sources": sources})
+                out = self.fn(lists + "chk_firewall; echo rc=$?")
+                self.assertIn("rc=2", out)
+                self.assertIn(why, out)
+                self.assertNotIn("Traceback", out)
+        self.zones(trusted={"target": "ACCEPT", "interfaces": ["vxlan.calico"], "sources": ["10.1.0.0/16"]})
+        with open(self.cfg) as f:                                             # a word in the list
+            text = f.read().replace('"10.152.183.0/24"]', '"10.152.183.0/24", "pods"]')
+        with open(self.cfg, "w") as f:
+            f.write(text)
+        out = self.fn(lists + "chk_firewall; echo rc=$?")
+        self.assertIn("rc=2", out)
+        self.assertIn("share.accept_sources_allowed: 'pods' is not one network", out)
+
+    def test_each_allowed_entry_is_one_network_checked_every_time(self):
+        for entries, why in (('["10.1.0.0/16 10.152.183.0/24"]', "'10.1.0.0/16 10.152.183.0/24' is not one network"),
+                             ('["10.1.0.0/16", "10.152.183.0"]', None),            # one address: a /32, fine
+                             ('["10.1.0.0/16", "10.152.183.0/33"]', "'10.152.183.0/33' is not one network"),
+                             ('["10.1.0.0/16\\n10.152.183.0/24"]', "'10.1.0.0/16\\n10.152.183.0/24' is not one network"),
+                             ('["10.1.0.0/16", ""]', "'' is not one network"),
+                             ('["fe80::%eth0\\n10.1.0.0/16"]', "'fe80::%eth0\\n10.1.0.0/16' is not one network"),
+                             ('["fd00::%pods/64"]', "'fd00::%pods/64' is not one network"),
+                             ('[" 10.1.0.0/16"]', "' 10.1.0.0/16' is not one network")):
+            with self.subTest(entries):
+                with open(self.cfg) as f:
+                    text = f.read().split("accept_sources_allowed")[0].rstrip("\n") + "\n"
+                with open(self.cfg, "w") as f:
+                    f.write(text + f"accept_sources_allowed = {entries}\n")
+                # the fixture's zones hold no sources: the list is checked all the same
+                out = self.fn("chk_unit() { :; }; chk_conf() { :; }; chk_firewall; echo rc=$?")
+                if why:
+                    self.assertIn("rc=2", out)
+                    self.assertIn(why, out)
+                else:
+                    self.assertIn("rc=0", out)
+
+    def test_a_running_smbd_counts_only_with_its_unit_loaded_as_hb_s(self):
+        self.zones(trusted={"target": "ACCEPT", "interfaces": ["vxlan.calico"], "sources": ["10.1.0.0/16"]})
+        with open(self.cfg, "a") as f:
+            f.write('accept_sources_allowed = ["10.1.0.0/16"]\n')
+        lists = "chk_unit() { :; }; chk_conf() { :; }; "                    # hb's drop-in and smb.conf on disk
+        box = self.box()
+        box["active"], box["masked"], box["loaded"] = ["smbd"], ["smbd"], {}  # masked while it ran
+        self.box(box)
+        out = self.fn(lists + "chk_firewall; echo rc=$?")
+        self.assertIn("rc=2", out)
+        self.assertIn("aren't in place yet", out)
+        out = self.fn(lists + "unit_loaded() { :; }; chk_firewall; echo rc=$?")   # loaded as hb's: fine
+        self.assertIn("rc=0", out)
+        box["manager_down"] = True                                            # systemd doesn't answer
+        self.box(box)
+        out = self.fn(lists + "unit_loaded() { :; }; chk_firewall; echo rc=$?")
+        self.assertIn("rc=2", out)
+        self.assertIn("aren't in place yet", out)
+
     def test_on_fedora_another_drop_in_is_no_restart_loop(self):
         self.rpm_box()
         box = self.box()

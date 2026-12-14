@@ -36,12 +36,15 @@
 #   smb       smb enabled and running; nmb (NetBIOS) off
 #   password  the user has a Samba password, and Samba knows no one else
 #   firewall  445/tcp open in the tunnel's firewalld zone and in no other
-#             (hb fw's job; checked here)
+#             (hb fw's job; checked here). A zone that accepts everything may
+#             hold sources in share.accept_sources_allowed (a cluster's pods),
+#             left to smbd's own address lists while unit and conf are in place
 #
 # On each PC, once the tunnel is up: map \\<wg address>\<NAME> as a drive, with
 # the user name and the Samba password, and let Windows remember it.
 #
-# Config ([share] in hb.toml): user, shares ("NAME PATH"; ~ is the user's home).
+# Config ([share] in hb.toml): user, shares ("NAME PATH"; ~ is the user's home),
+# accept_sources_allowed.
 # The interface and address come from [wg].
 set -u
 source "$(dirname "$(readlink -f "$0")")/../lib/hb.sh"
@@ -499,9 +502,43 @@ zone_table() {
 }
 zones445() { zone_table | awk '$3 == "yes" {print $1}'; }
 
+# lists_in_place — smbd's own address lists hold: hb's drop-in and smb.conf (the unit and conf
+# items), and an smbd that runs has its unit loaded as hb's (one masked while it ran keeps the lists
+# it started with, which hb hasn't seen); no answer from systemd: can't tell
+lists_in_place() {
+  chk_unit >/dev/null && chk_conf >/dev/null || return 1
+  case "$(systemctl is-active "$SMB" 2>/dev/null)" in
+    inactive|failed) return 0 ;;
+    '') return 1 ;;
+    *) unit_loaded >/dev/null ;;
+  esac
+}
+
+# allowed_nets — share.accept_sources_allowed, each entry exactly as hb.toml has it (hb config show
+# prints the list as a Python literal; get's one line per item would split an entry holding a
+# newline), every one a single network: prints them one per line, or the entry that isn't and fails
+allowed_nets() {
+  "$HB_ROOT/tools/hb-config" show | python3 -IB -c 'import ast, ipaddress, sys
+key = "share.accept_sources_allowed = "
+line = next((l for l in sys.stdin if l.startswith(key)), None)
+if line is None:
+    print("hb config show has no share.accept_sources_allowed"); sys.exit(1)
+nets = []
+for w in ast.literal_eval(line[len(key):].strip()):
+    try:
+        if not isinstance(w, str) or "%" in w or any(c.isspace() for c in w):
+            raise ValueError                  # a scope ID (%...) may hold anything, a newline too
+        nets.append(ipaddress.ip_network(w))
+    except ValueError:
+        print(f"share.accept_sources_allowed: {w!r} is not one network"); sys.exit(1)
+print("\n".join(str(n) for n in nets))'
+}
+
 chk_firewall() {
   managed || { echo "not managed"; return 0; }
-  local zone table dev z
+  local zone table dev z LEFT_TO_SMBD="" allowed
+  # checked whether or not a zone needs it: a typo shows at once
+  allowed="$(allowed_nets)" || { echo "$allowed"; return 2; }
   zone="$(firewall-cmd --get-zone-of-interface="$IFACE" 2>/dev/null)" \
     || { echo "$IFACE has no firewalld zone: hb fw"; return 2; }
   table="$(zone_table)"
@@ -518,17 +555,40 @@ except ValueError:
     sys.exit(1)' "$(network)" "$srcs"; then
     echo "zone $zone is bound to sources outside $(network) ($srcs): 445/tcp would be open to them"; return 2
   fi
-  # zones that accept everything, bound to sources: those must lie within the tunnel too (an
-  # ACCEPT zone of interfaces, such as pods' in trusted, is left to smbd's own address list)
-  local z2 s2
+  # zones that accept everything, bound to sources: those must lie within the tunnel, or within
+  # share.accept_sources_allowed (a cluster's pods and services, say), which is left to smbd's own
+  # address lists as an ACCEPT zone of interfaces is (pods' in trusted) -- but only while those
+  # lists are in place (lists_in_place)
+  local z2 s2 left lists=""
   while read -r z2 s2; do
-    python3 -IB -c 'import ipaddress, sys
-net = ipaddress.ip_network(sys.argv[1])
-try:
-    sys.exit(0 if all(ipaddress.ip_network(s).version == net.version and ipaddress.ip_network(s).subnet_of(net)
-                      for s in sys.argv[2].split(",")) else 1)
-except ValueError:
-    sys.exit(1)' "$(network)" "$s2" || { echo "zone $z2 accepts everything from $s2: 445/tcp too"; return 2; }
+    left="$(python3 -IB -c 'import ipaddress, sys
+def nets(words, what):
+    out = []
+    for w in words:
+        try:
+            out.append(ipaddress.ip_network(w))
+        except ValueError:
+            print(f"{what}: {w} is not a network"); sys.exit(2)
+    return out
+tunnel = [ipaddress.ip_network(sys.argv[1])]
+allowed = [ipaddress.ip_network(w) for w in sys.argv[3].split("\n") if w]   # allowed_nets: one per line
+srcs = nets(sys.argv[2].split(","), f"zone {sys.argv[4]}")
+within = lambda s, among: any(s.version == n.version and s.subnet_of(n) for n in among)
+outside = [s for s in srcs if not within(s, tunnel)]
+if any(not within(s, allowed) for s in outside):
+    sys.exit(1)
+print(",".join(str(s) for s in outside))' "$(network)" "$s2" "$allowed" "$z2")"
+    case $? in
+      0) ;;
+      2) echo "$left"; return 2 ;;
+      *) echo "zone $z2 accepts everything from $s2: 445/tcp too (or name them in share.accept_sources_allowed)"; return 2 ;;
+    esac
+    [ -n "$left" ] || continue
+    if [ -z "$lists" ]; then
+      lists_in_place && lists=ok || lists=no
+    fi
+    [ "$lists" = ok ] || { echo "zone $z2 accepts everything from $left, left to smbd's own address lists, which aren't in place yet (the unit and conf items)"; return 2; }
+    LEFT_TO_SMBD="${LEFT_TO_SMBD:+$LEFT_TO_SMBD; }zone $z2 lets in $left"
   done < <(awk '$2 == "ACCEPT" && $5 != "-" {print $1, $5}' <<< "$table")
   local rich; rich="$(awk '$6 == "yes" {print $1}' <<< "$table" | paste -sd' ')"
   [ -z "$rich" ] || { echo "rich rules open 445/tcp (zone $rich): hb can't tell to whom; use fw.zones.$zone.ports"; return 2; }
@@ -545,7 +605,9 @@ except ValueError:
   open="$(awk '$3 != "no" {print $1}' <<< "$table")"
   others="$(grep -vx "$zone" <<<"$open" | paste -sd' ')"
   [ -z "$others" ] || { echo "445/tcp is (or may be, by a port's name) open in zone $others, not only $zone: remove it there (hb fw)"; return 2; }
-  awk -v z="$zone" '$1 == z && $3 == "yes" {f = 1} END {exit !f}' <<< "$table" && { echo "445/tcp open in zone $zone only"; return 0; }
+  local note=""
+  [ -z "$LEFT_TO_SMBD" ] || note=" ($LEFT_TO_SMBD: share.accept_sources_allowed, kept out by smbd's own lists)"
+  awk -v z="$zone" '$1 == z && $3 == "yes" {f = 1} END {exit !f}' <<< "$table" && { echo "445/tcp open in zone $zone only$note"; return 0; }
   echo "445/tcp isn't open in zone $zone: add \"445/tcp\" to fw.zones.$zone.ports, then hb fw apply"; return 2
 }
 

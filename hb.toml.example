@@ -349,6 +349,9 @@ ignoreip = []                 # never banned: fixed addresses or networks, e.g. 
 # Open 445/tcp in the WireGuard zone first: add "445/tcp" to fw.zones.<zone>.ports.
 user = ""                     # e.g. "you"; empty: hb share manages nothing
 shares = []                   # "NAME PATH", e.g. "workspaces ~/workspaces"; ~ is the user's home
+accept_sources_allowed = []   # networks a firewalld zone that accepts everything may hold as sources, such as
+                              # a cluster's pods and services: ["10.1.0.0/16", "10.152.183.0/24"]; smbd's own
+                              # address lists keep them out, so the firewall item asks those to be in place
 
 [webshell]
 # Your shell in a browser, over WireGuard (http://<wg address>:<port>). Open 7681/tcp in the

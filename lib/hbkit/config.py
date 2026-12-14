@@ -204,6 +204,7 @@ DEFAULTS = {
     "share": {
         "user": "",
         "shares": [],
+        "accept_sources_allowed": [],   # networks a zone that accepts everything may hold (smbd's lists keep them out)
     },
     "webshell": {
         "user": "",
