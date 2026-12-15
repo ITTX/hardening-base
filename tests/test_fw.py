@@ -9,7 +9,7 @@ import tomllib
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
-from tools import load_tool, temp_state  # noqa: E402
+from tools import FakeProc, load_tool, ssh_session, temp_state  # noqa: E402
 
 fw = load_tool("fw")
 
@@ -125,6 +125,7 @@ class ApplyTest(unittest.TestCase):
 
     def setUp(self):
         temp_state(self)
+        self.proc = FakeProc(self, ssh_session(200.0))   # confirms come from a new connection (A3)
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         root = tempfile.mkdtemp()
         self.etc, self.lib, binDir = (os.path.join(root, n) for n in ("etc", "lib", "bin"))
@@ -140,11 +141,12 @@ class ApplyTest(unittest.TestCase):
         os.environ["PATH"] = binDir + os.pathsep + os.environ["PATH"]
         with open(os.path.join(self.etc, "public.xml"), "w") as f:
             f.write(PUBLIC_XML)
-        old = (fw.ETC, fw.LIB, fw.notify, fw.busy)
+        old = (fw.ETC, fw.LIB, fw.notify, fw.busy, fw.UFW_CONF)
         self.addCleanup(lambda: setattr(fw, "ETC", old[0]) or setattr(fw, "LIB", old[1])
-                        or setattr(fw, "notify", old[2]) or setattr(fw, "busy", old[3]))
+                        or setattr(fw, "notify", old[2]) or setattr(fw, "busy", old[3])
+                        or setattr(fw, "UFW_CONF", old[4]))
         self.notes = []
-        fw.ETC, fw.LIB = self.etc, self.lib
+        fw.ETC, fw.LIB, fw.UFW_CONF = self.etc, self.lib, os.path.join(root, "ufw.conf")
         fw.notify = lambda *a: self.notes.append(a)
         fw.busy = lambda: []
         self.cfg = {"fw": {"revert_minutes": 5, "zones": {
@@ -159,6 +161,21 @@ class ApplyTest(unittest.TestCase):
     def read(self, name):
         with open(os.path.join(self.etc, name)) as f:
             return f.read()
+
+    def test_confirm_comes_only_from_a_connection_opened_after_the_change(self):
+        self.assertEqual(fw.do_apply(self.cfg, yes=True), 0)
+        self.assertEqual(fw.GUARD.pending()["applied"], {"boot_id": "boot-1", "uptime": 100.0, "ns": " ", "waiting": 0})
+        self.proc.parents(ssh_session(60.0))                          # the shell that applied it
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(fw.do_confirm(), 2)
+        self.assertIn("opened before the change", out.getvalue())
+        self.assertIn("sudo hb fw confirm --without-new-login", out.getvalue())
+        self.assertIsNotNone(fw.GUARD.pending())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fw.do_confirm(without_new_login=True), 0)
+        self.assertIn("without a new login", self.notes[-1][2])
+        self.assertIsNone(fw.GUARD.pending())
 
     def test_cycle(self):
         self.assertEqual(fw.do_plan(self.cfg), 1)
@@ -195,6 +212,19 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(fw.do_apply(self.cfg, yes=True), 2)
         self.assertFalse(os.path.exists(self.log) and "systemd-run" in self.calls())
         self.assertEqual(fw.verdict(self.cfg)[0], 2)
+
+    def test_ufw_switched_on_as_well_stops_everything(self):
+        with open(fw.UFW_CONF, "w") as f:                          # Ubuntu's, installed and off
+            f.write("# /etc/ufw/ufw.conf\n#\n\n# Set to yes to start on boot.\nENABLED=no\n\nLOGLEVEL=low\n")
+        self.assertEqual(fw.do_plan(self.cfg), 1)
+        with open(fw.UFW_CONF, "w") as f:                          # ufw enable
+            f.write("ENABLED=yes\nLOGLEVEL=low\n")
+        self.assertEqual(fw.do_plan(self.cfg), 2)
+        self.assertEqual(fw.do_apply(self.cfg, yes=True), 2)
+        self.assertEqual(self.read("public.xml"), PUBLIC_XML)
+        self.assertFalse(os.path.exists(self.log) and "systemd-run" in self.calls())
+        self.assertEqual(fw.verdict(self.cfg), (2, f"fail: ufw is {fw.UFW_ON}"))
+        self.assertIn("sudo ufw disable", fw.UFW_ON)
 
     def test_busy_box_needs_a_human(self):
         fw.busy = lambda: ["1 call in progress"]

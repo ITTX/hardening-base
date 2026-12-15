@@ -55,6 +55,13 @@ DEFAULTS = {
         "cert_warn_days": 14,
         "nvme_wear_warn_pct": 80,
         "pod_grace_minutes": 15,   # a pod or node not Ready this long counts as down (deploys, reboots: less)
+        "units_ignore": [],        # globs: failed systemd units known to fail, not counted
+        # globs: folders, locations or config files a web server is meant to list (the stock icons
+        # folders; users' public_html, listed only where UserDir is on)
+        "listings_allowed": ["/usr/share/apache2/icons", "/usr/share/httpd/icons", "/home/*/public_html"],
+        "release_warn_days": 90,   # warn this long before the release's end of support
+        "obsolete_allowed": [],    # globs: installed packages no repository has, kept on purpose
+        "mac": "enforcing",        # SELinux or AppArmor at least: "enforcing", "permissive" or "off"
     },
     "snapshot": {
         "dir": "/.hb-snapshots",
@@ -77,6 +84,7 @@ DEFAULTS = {
     },
     "backup": {
         "repo": "",
+        "elsewhere": "",        # what backs the disk up when hb backup doesn't, e.g. "the provider's nightly backups"
         "password_file": "/etc/hb/secrets/restic-password",
         "require_mount": "",
         "paths": [],
@@ -87,11 +95,14 @@ DEFAULTS = {
         "keep_monthly": 12,
         "warn_hours": 26,
         "fail_hours": 50,
+        "repo_warn_pct": 80,     # a repository that is a folder: its disk this full warns
+        "repo_fail_pct": 95,     # ... and fails (the next backup may not fit)
         "read_data_percent": 10,
         "restic_version": "",   # "": the restic on PATH; a version: restic's own release, by hb install
         "restic_sha256": "",
         "dumps": [],            # hb dump: databases dumped before each backup
-        "dumps_ignore": [],     # hb dump: database images that need no dump (a cache, say)
+        "dumps_auto": [],       # hb dump: postgres, mysql, redis: found and dumped by hb's own rules
+        "dumps_ignore": [],     # hb dump: databases that need no dump (a cache, say)
         "dumps_max_mb": 10240,  # all of one run's dumps together
     },
     "restore": {
@@ -159,7 +170,16 @@ DEFAULTS = {
         "keys": [],
         "codes": False,
         "key_only_from": [],
+        "forwarding": True,     # false: no agent, TCP, X11 or socket forwarding (a box running unreviewed code)
         "revert_minutes": 5,
+    },
+    "report": {
+        "key": "",              # the watching box's public key (hb watch key there): it may read this box's checks
+        "from": [],             # the networks it connects from, e.g. ["198.51.100.10/32"]
+    },
+    "watch": {
+        "boxes": [],            # [{name, address, host_key[, port]}]: boxes whose checks this box reads
+        "stale_minutes": 45,    # no answer, or results this old: a fail (a reboot is a warn)
     },
     "totp": {
         "issuer": "",
@@ -184,6 +204,7 @@ DEFAULTS = {
     "share": {
         "user": "",
         "shares": [],
+        "accept_sources_allowed": [],   # networks a zone that accepts everything may hold (smbd's lists keep them out)
     },
     "webshell": {
         "user": "",
@@ -198,6 +219,7 @@ DEFAULTS = {
     },
     "upgrade": {
         "enabled": False,
+        "start": "04:30",       # hb-upgrade.timer's first run; then every 30 minutes before window_end
         "window_end": "07:00",
         "snaps": [],
         "refresh_snaps": True,
@@ -205,6 +227,7 @@ DEFAULTS = {
         "force_after_days": 0,
         "release": "",
         "security_only": False,
+        "bug_fixes": False,     # Debian, Ubuntu: unattended-upgrades takes <codename>-updates too
         "repos": [],
         "after": [],
         "extra": [],            # [{repo, packages}]: these packages take every update from that repo too
@@ -215,6 +238,7 @@ DEFAULTS = {
         "max_load": 2.0,
         "processes": ["make", "cargo", "rustc", "cc1", "cc1plus", "go", "gradle", "mvn", "npm", "pytest",
                       "buildkitd", "dnf", "rpm"],
+        "ports": [],            # local TCP ports: busy while a connection to one is up (a build server's)
     },
     "digest": {
         "reminders": [],
@@ -227,6 +251,20 @@ DEFAULTS = {
         "crl_warn_days": 3,     # less time than this to a CRL's next update warns; less than a day fails
         "crl_max_age_hours": 0,  # a CRL signed longer ago than this warns (its signer stopped); 0: off
         "cert_manager": False,  # cert-manager's Certificates in the cluster (microk8s)
+    },
+    "audit": {
+        "enabled": False,
+        "controls": "iso27001",  # name ISO/IEC 27001:2022 Annex A controls in the report; "" leaves them out
+        "keep_days": 400,        # day records kept (a month's report needs its days; a year and a bit)
+        "title": "",             # the report's heading; empty: the host name
+    },
+    "integrity": {
+        "enabled": False,
+        "allow": ["/boot/efi", "/boot/efi/*"],   # globs: files known to differ (vfat keeps no modes)
+        "config_files": False,  # true: changed config files count too (hb inventory notes them already)
+        "sums": [],             # lists of SHA-256 hashes (sha256sum's format, full paths) for files no package has
+        "system_allow": [],     # globs: files and folders in system folders known to be open to others
+        "web_writable_allowed": [],   # globs: served folders the web server writes on purpose (cache, uploads)
     },
     "secrets": {
         "enabled": False,
@@ -301,6 +339,45 @@ def get(cfg, dotted):
             raise KeyError(dotted)
         node = node[part]
     return node
+
+
+# whole-number defaults the tools read as any number (hb certs' thresholds, hb disk's sizes)
+ANY_NUMBER = {"certs.warn_days", "certs.fail_days", "certs.crl_warn_days", "certs.crl_max_age_hours",
+              "disk.show_gb", "disk.stale_gb"}
+
+
+def wrong_types(data, defaults=DEFAULTS, prefix=""):
+    """Settings whose type isn't their default's, as "key: what it should be": a list written
+    as a string, for one, which an allowlist reads letter by letter (Codex review 10 Dec). A
+    decimal default takes a whole number too; unknown keys are unknown_keys'."""
+    found = []
+    for key, val in data.items():
+        if key not in defaults:
+            continue
+        d, name = defaults[key], prefix + key
+        if isinstance(d, dict):
+            if not isinstance(val, dict):
+                found.append(f"{name}: a table, not {val!r}")
+            elif d:
+                found += wrong_types(val, d, f"{name}.")
+            continue
+        if isinstance(d, bool):
+            ok, want = isinstance(val, bool), "true or false"
+        elif isinstance(d, int) and name in ANY_NUMBER:
+            ok, want = isinstance(val, (int, float)) and not isinstance(val, bool), "a number"
+        elif isinstance(d, int):
+            ok, want = isinstance(val, int) and not isinstance(val, bool), "a whole number"
+        elif isinstance(d, float):
+            ok, want = isinstance(val, (int, float)) and not isinstance(val, bool), "a number"
+        elif isinstance(d, str):
+            ok, want = isinstance(val, str), "a string"
+        elif isinstance(d, list):
+            ok, want = isinstance(val, list), "a list"
+        else:
+            continue
+        if not ok:
+            found.append(f"{name}: {want}, not {val!r}")
+    return found
 
 
 def unknown_keys(data, defaults=DEFAULTS, prefix=""):

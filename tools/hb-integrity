@@ -1,0 +1,832 @@
+#!/usr/bin/python3 -IB
+"""hb-integrity — installed programs and libraries as their packages shipped them.
+
+  hb integrity [show]          the last check: files that differ from their package, and what changed
+  hb integrity scan [--quiet]  check every installed package's files now and keep the result
+                               (hb-integrity.timer, nightly 02:30; a minute or so, at the lowest priority)
+  hb integrity check           one-line verdict from the last check (exit 0 ok, 1 warn, 2 fail)
+
+The package database is the baseline: rpm -Va on rpm boxes (Fedora, Amazon Linux), dpkg --verify on
+dpkg ones (Debian, Ubuntu). A file whose content, size, owner, group, mode, capabilities or link
+target differs from what its package installed fails the check: a replaced binary or library is
+how a compromise hides. A file of a package that is missing warns. Not counted: config files (they
+are meant to change, and hb inventory notes it when they do), documentation, licences and ghost
+files, and a changed modification time alone. integrity.allow (globs) names files known to differ.
+rpm runs none of the packages' own verify scripts (a root job runs no package-supplied code).
+
+While a package transaction runs (dnf, rpm, apt, dpkg, ...), files are half-installed: the scan
+waits for it (WAIT_SECONDS at most), and otherwise keeps the last result and says why. A scan during
+which the installed packages changed is thrown away the same way; hb upgrade waits for a scan that
+runs (busy.d/jobs). Each finding names its package; show marks the ones new since the scan before.
+
+The EFI system partition (/boot/efi) is vfat, which keeps no modes: its modes never match, so
+integrity.allow names it by default. A mode tighter than the packaged one (no permission added: a
+daemon closing its own state folder, as docker and containerd do) is a note, not counted; one that
+adds a permission (write, setuid, ...) fails, with both modes. rpm keeps modes, dpkg doesn't.
+
+Programs that come from no package (an upstream release unpacked into /opt, say) can be checked
+against a list of their SHA-256 hashes, in sha256sum's format with full paths, as `sha256sum
+/opt/x/bin/*` writes it: integrity.sums names such lists. Each listed file must match its hash
+(a changed one fails, a missing one warns), every entry in a listed file's folder must be listed
+(another file, folder or link there fails), and the lists, the files, their folders and every
+folder above them must be root's alone (whoever else can write there could change a program and
+its hash together). hb reads only through paths that are: a list, file or folder someone else
+could change fails, and isn't read. A list that changed since the check before warns once: the
+programs were upgraded, or someone rewrote it.
+
+System folders must be root's alone: /, /var, /var/lib and /root themselves, and everything in
+/etc, /usr, /boot and the package database (/var/lib/dpkg; rpm's /var/lib/rpm on Amazon Linux,
+/usr/lib/sysimage/rpm on Fedora), and in /bin, /sbin and /lib* where they are folders rather than
+links into /usr. Root reads its settings and runs its programs from them, so a folder or file there
+that another account owns, that another group or anyone can write to (a sticky bit doesn't help:
+one new file in /etc/cron.d is enough), or that has an access ACL, fails: a web server's account
+that owns /etc can replace any file in it. Links aren't followed. What a package makes that way on
+purpose passes when it is exactly so, and that is where the families differ. rpm records each
+file's owner, group and mode: what matches an installed package's record passes (rpm -Va reports
+what doesn't; Fedora's and Amazon Linux's own packages make nothing in these folders open to
+others). dpkg records neither, and dpkg --verify looks at content only, so on Debian and Ubuntu
+this is the only check of them, and hbkit.distro's SHIPPED_OPEN lists what Debian's and Ubuntu's
+packages make so: /usr/bin/at, setuid daemon; MariaDB's PAM helper folder, mysql's; Ubuntu's
+/etc/landscape, which its client's group writes; root:staff 2775 folders in /usr/local, while
+staff has no one in it. integrity.system_allow (globs) names others known to be so;
+integrity.allow doesn't (its default, the EFI partition, would hide that anyone could write the
+boot loader). The first SYSTEM_AT_MOST are kept, the rest counted.
+
+An upgrade doesn't replace a config file in /etc that was changed: it leaves the package's newer
+one beside it (.dpkg-dist, .dpkg-new, .ucf-dist, .ucf-new; .rpmnew), and the old settings stay for
+good, a module the program no longer has or a default since made safer among them. Each such file
+warns until it's merged and removed; an old copy an upgrade kept (.dpkg-old, .dpkg-bak, .ucf-old;
+.rpmsave, .rpmorig) is a note, not counted. integrity.allow names either kind known to stay.
+
+What a running web server (Apache, nginx) serves, its DocumentRoots and Aliases, roots and
+aliases, mustn't be changeable by the accounts it runs as (Apache's and nginx's User, PHP-FPM's
+pools): a hole in any script it runs would then rewrite the site's code. A folder they own or can
+write (by group, or anyone) warns, whole: whatever is in it can be replaced; outside such folders
+a code file they could rewrite (.php, .phtml, .phar, .inc, .cgi, .pl, .py, .rb, .sh, .htaccess,
+.user.ini) does. integrity.web_writable_allowed (globs; a folder covers what is in it) names what
+a site writes on purpose: a cache, uploads, the config a settings page saves.
+
+Config ([integrity] in hb.toml): enabled, allow, config_files (true: config files count too), sums,
+system_allow, web_writable_allowed.
+"""
+import datetime
+import fnmatch
+import grp
+import hashlib
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
+from hbkit import config, distro, sudocheck, util, web  # noqa: E402
+
+# rpm's verify line, which dpkg --verify writes too: the flags (9 columns, or "missing"), the file's
+# kind when it has one (c config, d doc, g ghost, ...), the path, and maybe a note in parentheses
+# ("(Permission denied)"). rpm pads "missing" and the flags differently, dpkg with one space.
+LINE = re.compile(r"^(missing|[.?SM5DLUGTPF]{9})\s+(?:([a-z])\s+)?(/.*?)(?: \(([^()]*)\))?$")
+WHAT = {"S": "size", "M": "mode", "5": "content", "D": "device", "L": "link target", "U": "owner", "G": "group",
+        "P": "capabilities"}               # T (time) isn't counted; F is dpkg's rpm-style filler
+IGNORED_KINDS = set("dglra")               # documentation, ghost, licence, readme, build artifact
+CONFIG_KINDS = set("cn")                   # config, and config never replaced (noreplace)
+SCAN_SECONDS = 3 * 3600
+WAIT_SECONDS = 1800
+SCAN_WARN_DAYS = 2
+OWNERS_AT_MOST = 60                        # findings whose package is looked up
+SUM_LINE = re.compile(r"^([0-9a-fA-F]{64}) [ *](/.+)$")      # sha256sum's: the hash, a space, " " or "*", the path
+FAILS = ("changed", "unlisted", "unsafe", "bad list")         # the kinds of finding that fail; the others warn
+# where root reads its settings and runs its programs from: walked whole, with the package
+# database's folder (a tree that is a link, as /bin is on a merged /usr, isn't: its target is), and
+# the folders on the way, alone
+SYSTEM_TREES = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
+SYSTEM_FOLDERS = ("/", "/var", "/var/lib", "/root")
+SYSTEM_TOP = "/"                           # the tests' stand-in for /
+SYSTEM_AT_MOST = 100                       # findings kept; the rest are counted
+# In /etc: the package's newer config, left beside the one in use (it was changed, so the upgrade
+# didn't replace it); and an old copy an upgrade kept of the one before
+CONFIG_PENDING = (".dpkg-dist", ".dpkg-new", ".ucf-dist", ".ucf-new", ".rpmnew")
+CONFIG_OLD = (".dpkg-old", ".dpkg-bak", ".ucf-old", ".rpmsave", ".rpmorig")
+CONFIG_SHOWN = 50                            # shown; all are kept, for the allowlist to judge (Codex 10 Dec)
+# What a web server serves, that the accounts it runs as can change: code they can rewrite. A
+# folder they can write counts whole (anything in it can be replaced); outside such folders, these
+# files: what the server runs or obeys, rather than what it hands out
+WEB_CODE = re.compile(r"\.(php\d?|phtml|phar|inc|cgi|pl|py|rb|sh)$|(^|/)(\.htaccess|\.user\.ini)$")
+WEB_AT_MOST = 1000                           # findings kept (what the allowlist leaves is judged)
+WEB_SHOWN = 50                               # of them, shown
+ACL_NAMES = ("system.posix_acl_access", "system.posix_acl_default")
+WEB_WALK_AT_MOST = 1_000_000                 # entries looked at, all served folders together
+
+
+def settings_problem(cfg):
+    i = cfg["integrity"]
+    for key in ("enabled", "config_files"):
+        if not isinstance(i[key], bool):
+            return f"integrity.{key} {i[key]!r} must be true or false"
+    for key in ("allow", "sums", "system_allow", "web_writable_allowed"):
+        if not isinstance(i[key], list) or not all(isinstance(g, str) and g.startswith("/") for g in i[key]):
+            return f"integrity.{key} must be a list of full paths" + (" (globs)" if key != "sums" else "")
+    return None
+
+
+def parse(out, cfg):
+    """[{"path", "kind": "changed" | "missing", "what": [...], "flags", "config"}] from verify output,
+    and the number of other lines: errors, and files that couldn't be checked (a note such as
+    "Permission denied", which root doesn't meet)."""
+    found, other = [], 0
+    for line in out.splitlines():
+        m = LINE.match(line.rstrip())
+        if not m or m.group(4):
+            if line.strip():
+                other += 1
+            continue
+        flags, kind, path = m.group(1), m.group(2) or "", m.group(3)
+        if kind in IGNORED_KINDS or (kind in CONFIG_KINDS and not cfg["integrity"]["config_files"]):
+            continue
+        config = kind in CONFIG_KINDS
+        if flags == "missing":
+            found.append({"path": path, "kind": "missing", "what": [], "flags": flags, "config": config})
+            continue
+        what = [WHAT[f] for f in flags if f in WHAT]          # "?" (couldn't check) and "." aren't changes
+        if what:
+            found.append({"path": path, "kind": "changed", "what": what, "flags": flags, "config": config})
+    return found, other
+
+
+def busy():
+    """The package tool that runs now, or None."""
+    return distro.package_tool_running(util.run)
+
+
+def installed(db):
+    """The installed packages with their versions, sorted, or None."""
+    rc, out, _ = util.run(*distro.list_command(db), timeout=300)
+    return sorted(out.split("\n")) if rc == 0 else None
+
+
+def packaged_mode(db, path):
+    """The permission bits path's package installed it with, or None."""
+    cmd = distro.modes_command(db, path)
+    if not cmd:
+        return None
+    rc, out, _ = util.run(*cmd, timeout=60)
+    for line in out.splitlines() if rc == 0 else []:
+        mode, _, name = line.partition(" ")
+        if name == path and mode.isdigit():
+            return int(mode) & 0o7777
+    return None
+
+
+def mode_now(path):
+    try:
+        return os.lstat(path).st_mode & 0o7777
+    except OSError:
+        return None
+
+
+def judge_mode(db, f):
+    """For a finding whose only change is its mode: both modes, and whether it only got tighter."""
+    if f["what"] != ["mode"]:
+        return
+    was, now = packaged_mode(db, f["path"]), mode_now(f["path"])
+    if was is None or now is None:
+        return
+    f["modes"] = [now, was]
+    if now & ~was == 0:
+        f["tighter"] = True
+
+
+def owner(db, path):
+    rc, out, _ = util.run(*distro.owner_command(db, path), timeout=60)
+    if rc:
+        return ""
+    first = out.strip().splitlines()[0] if out.strip() else ""
+    return first.split(":")[0] if db == "dpkg" else first
+
+
+LIST_MAX = 1 << 20                          # a hash list's size at most
+
+
+def open_regular(path):
+    """(an open binary file, None), or (None, why): a file, never a link, FIFO, device or folder
+    (opening a FIFO would wait forever)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        return None, "a link, not a file" if os.path.islink(path) else e.strerror.lower()
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None, "not a regular file"
+    return os.fdopen(fd, "rb"), None
+
+
+def sha256(path):
+    """The file's SHA-256 (hex), or (None, why)."""
+    f, why = open_regular(path)
+    if f is None:
+        return None, why
+    h = hashlib.sha256()
+    with f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest(), None
+
+
+def finding(path, kind, what, lst):
+    return {"path": path, "kind": kind, "what": what, "flags": "", "config": False, "list": lst}
+
+
+SUBJECT = re.compile(r"^(/.*?)(?: is | can be | has | \(a link\) is )(.*)$")
+
+
+def unsafe(problem, lst):
+    """A finding for one of sudocheck.root_only's problems, under the file or folder it names."""
+    m = SUBJECT.match(problem)
+    return finding(m.group(1), "unsafe", [problem[len(m.group(1)) + 1:]], lst) if m else \
+        finding(lst, "unsafe", [problem], lst)
+
+
+def check_sums(cfg, prev=None):
+    """(findings, {list: its own SHA-256}, files listed) for integrity.sums. A list that can't be
+    checked is a finding, never an end to the scan (its result has to be kept)."""
+    found, digests, listed = [], {}, 0
+    for lst in cfg["integrity"]["sums"]:
+        try:
+            f, d, n = check_list(lst, prev)
+        except Exception as e:                        # one list's trouble never ends the scan
+            f, d, n = [finding(lst, "bad list", [f"couldn't be checked: {repr(e)[:120]}"], lst)], {}, 0
+        found += f
+        digests.update(d)
+        listed += n
+    seen, unique = set(), []                              # a folder above two files is judged once
+    for f in found:
+        key = (f["path"], f["kind"], tuple(f["what"]))
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    return unique, digests, listed
+
+
+def check_list(lst, prev):
+    """check_sums for one list. Read only through paths that are root's alone: a list, file or
+    folder someone else could change is a finding, and isn't read (its content would be theirs)."""
+    found, digests = [], {}
+    before = (prev or {}).get("sums") or {}
+    found += [unsafe(p, lst) for p in sudocheck.root_only(lst)]
+    if found:
+        return found, digests, 0
+    f, why = open_regular(lst)
+    if f is None:
+        return [finding(lst, "bad list", [f"can't be read: {why}"], lst)], digests, 0
+    with f:
+        raw = f.read(LIST_MAX + 1)
+    if len(raw) > LIST_MAX:
+        return [finding(lst, "bad list", [f"more than {LIST_MAX // 1024} KB"], lst)], digests, 0
+    digests[lst] = hashlib.sha256(raw).hexdigest()
+    if lst in before and before[lst] != digests[lst]:
+        found.append(finding(lst, "relisted", [f"the list changed since {when(prev['ts'], '%d %b')}"], lst))
+    want = {}
+    for n, line in enumerate(raw.decode(errors="replace").splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        m = SUM_LINE.fullmatch(line.rstrip("\r\n"))
+        # a plain full path only: the kernel resolves "a/link/../b" through the link, a tidied
+        # path wouldn't, and hb would hash another file than the list names
+        if not m or os.path.normpath(m.group(2)) != m.group(2) or "\0" in m.group(2):
+            found.append(finding(lst, "bad list", [f"line {n} isn't 'SHA256  /full/path': {line[:60]!r}"], lst))
+            continue
+        want[m.group(2)] = m.group(1).lower()
+    for path, digest in sorted(want.items()):
+        # one walk decides: missing, someone else's, or root's alone (and only then read)
+        problems = sudocheck.root_only(path)
+        bad = [p for p in problems if not p.endswith(": no such file or directory")]
+        if bad:
+            found += [unsafe(p, lst) for p in bad]
+            continue
+        if problems:
+            found.append(finding(path, "missing", [], lst))
+            continue
+        have, why = sha256(path)
+        if have is None:
+            found.append(finding(path, "changed", [why], lst))
+        elif have != digest:
+            found.append(finding(path, "changed", ["content"], lst))
+    folders = {}                                      # one look per real folder, however many ways lead to it
+    for p in want:
+        folders.setdefault(os.path.realpath(os.path.dirname(p)), os.path.dirname(p))
+    names = {(os.path.realpath(os.path.dirname(p)), os.path.basename(p)) for p in want}
+    for real, folder in sorted(folders.items()):
+        if sudocheck.root_only(folder):
+            continue                                  # missing, or someone else's: said above, not read
+        try:                                          # closed too: a sticky folder takes anyone's new files
+            open_to = sudocheck.node_problems(folder, os.stat(folder), sticky_ok=False)
+        except OSError:
+            continue
+        if open_to:
+            found += [unsafe(p, lst) for p in open_to]
+            continue
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError:
+            continue                                  # not a folder: its files are said above
+        for e in entries:
+            if (real, e.name) not in names:
+                what = "a link" if e.is_symlink() else "a folder" if e.is_dir() else "a file"
+                found.append(finding(e.path, "unlisted", [what], lst))
+    return found, digests, len(want)
+
+
+def nobody_in(gid):
+    """No account has the group, as a member or as its own: no one but root acts with it."""
+    try:
+        members = grp.getgrgid(gid).gr_mem
+    except KeyError:
+        return False
+    return not members and not any(p.pw_gid == gid for p in pwd.getpwall())
+
+
+def shipped(fam, name, path, st):
+    """NAME (PATH, as under /) is one of what the family's packages make open on purpose
+    (distro.SHIPPED_OPEN), exactly so."""
+    for globs, user, group, mode, folder, empty in distro.SHIPPED_OPEN.get(fam, ()):
+        if any(fnmatch.fnmatchcase(name, g) for g in globs) and stat.S_ISDIR(st.st_mode) == folder \
+                and st.st_mode & 0o7777 == mode and sudocheck.name_of(uid=st.st_uid) == user \
+                and sudocheck.name_of(gid=st.st_gid) == group and not sudocheck.has_access_acl(path) \
+                and (not empty or nobody_in(st.st_gid)):
+            return True
+    return False
+
+
+def packaged_owners(db, names):
+    """{path: {(owner, group, mode with its type bits)}} as installed packages recorded them, for
+    the paths NAMES; {} where the database keeps none (dpkg), or with nothing to ask about."""
+    cmd = distro.owners_command(db)
+    if not cmd or not names:
+        return {}
+    rc, out, _ = util.run(*cmd, timeout=600)
+    got = {}
+    for line in out.splitlines() if rc == 0 else []:
+        path, user, group, mode = (line.split("\t") + ["", "", ""])[:4]
+        if path in names and mode.isdigit():
+            got.setdefault(path, set()).add((user, group, int(mode)))
+    return got
+
+
+def as_packaged(recorded, path, st):
+    """The node is exactly as an installed package recorded it (and has no ACL, which none records)."""
+    return any(sudocheck.name_of(uid=st.st_uid) == user and sudocheck.name_of(gid=st.st_gid) == group
+               and stat.S_IFMT(mode) == stat.S_IFMT(st.st_mode) and mode & 0o7777 == st.st_mode & 0o7777
+               for user, group, mode in recorded or ()) and not sudocheck.has_access_acl(path)
+
+
+def check_system(db, fam, top=None):
+    """(findings, entries looked at, findings past SYSTEM_AT_MOST) for the system folders: each
+    folder and file that someone besides root could change, as sudocheck judges a node (and a
+    sticky folder too), unless a package made it so (the database's record, or the family's
+    SHIPPED_OPEN where the database keeps none). Named as under /; sorted."""
+    top = top or SYSTEM_TOP
+    candidates, seen = [], 0
+
+    def look(path, st):
+        nonlocal seen
+        seen += 1
+        problems = sudocheck.node_problems(path, st, sticky_ok=False)
+        if problems:
+            rel = os.path.relpath(path, top)
+            candidates.append(("/" if rel == "." else "/" + rel, path, st, problems))
+
+    def node(rel):
+        p = os.path.join(top, rel.lstrip("/"))
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return None, None
+        return (None, None) if stat.S_ISLNK(st.st_mode) else (p, st)
+
+    for folder in SYSTEM_FOLDERS:
+        p, st = node(folder)
+        if p:
+            look(p, st)
+    trees = SYSTEM_TREES + distro.db_folders(db)
+    for tree in [t for t in trees if not any(t.startswith(u + "/") for u in trees)]:   # Fedora's rpm is in /usr
+        p, st = node(tree)
+        if not p:
+            continue
+        look(p, st)
+        stack = [p] if stat.S_ISDIR(st.st_mode) else []
+        while stack:
+            try:
+                entries = list(os.scandir(stack.pop()))
+            except OSError:
+                continue                                  # gone meanwhile; root reads every folder
+            for e in entries:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                look(e.path, st)
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(e.path)
+    recorded = packaged_owners(db, {c[0] for c in candidates})
+    found, more = [], 0
+    for name, path, st, problems in candidates:
+        if shipped(fam, name, path, st) or as_packaged(recorded.get(name), path, st):
+            continue
+        if len(found) >= SYSTEM_AT_MOST:
+            more += 1
+            continue
+        f = finding(name, "unsafe", [p[len(path) + 1:] for p in problems], None)
+        f["system"] = "folder" if stat.S_ISDIR(st.st_mode) else "file"
+        found.append(f)
+    return sorted(found, key=lambda f: f["path"]), seen, more
+
+
+def config_leftovers(top=None):
+    """{"pending": the package's newer config files waiting beside the ones in use, "old": old
+    copies an upgrade kept}, in /etc, named as under /, the first CONFIG_AT_MOST of each. A merge
+    left undone keeps the old file's settings for good: a module the program no longer has, a
+    default since made safer."""
+    etc = os.path.join(top or SYSTEM_TOP, "etc")
+    out = {"pending": [], "old": []}
+    for d, _, files in os.walk(etc):
+        for name in files:
+            for key, suffixes in (("pending", CONFIG_PENDING), ("old", CONFIG_OLD)):
+                if name.endswith(suffixes):
+                    out[key].append("/" + os.path.relpath(os.path.join(d, name), top or SYSTEM_TOP))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def web_writable(top=None, run=None, ids=None):
+    """{"served": [[folder, how]], "accounts": [...], "found": [{"path", "kind", "why", "via"}], "more": n,
+    "partial": bool}: what the running web servers serve that their own accounts (Apache's,
+    nginx's, PHP-FPM's) could change. A folder they can write is one finding, and not walked
+    further; a code file they can rewrite outside such folders is one. Links aren't followed."""
+    top = top or SYSTEM_TOP
+    served, accounts, groups, problem = web.servers(top, run)
+    if not served:
+        return {"served": [], "accounts": sorted(accounts), "found": [], "more": 0, "partial": False,
+                "config_cut": problem}
+    uids, gids = (ids or web.ids)(accounts, groups)
+    owner = {u: account_name(u) for u in uids}          # a numeric User with no name yet: its uid
+
+    def can_write(path, st):
+        if st.st_uid in uids:                  # its owner can make it writable whenever it likes
+            return f"{owner[st.st_uid]} owns it"
+        if st.st_mode & stat.S_IWGRP and st.st_gid in gids:
+            return f"its group {grp_name(st.st_gid)} can write it"
+        if st.st_mode & stat.S_IWOTH:
+            return "anyone can write it"
+        try:                                   # a named entry can grant what the mode doesn't show
+            if set(os.listxattr(path, follow_symlinks=False)) & set(ACL_NAMES):
+                return "it has an ACL, so who may write it can't be told from its mode (getfacl)"
+        except OSError:
+            pass
+        return None
+
+    found, more, walked, seen = [], 0, 0, set()
+
+    def note(path, kind, why, via):
+        nonlocal more
+        rel = web.name(path, top)
+        if rel in seen:
+            return
+        seen.add(rel)
+        if len(found) < WEB_AT_MOST:
+            found.append({"path": rel, "kind": kind, "why": why, "via": via})
+        else:
+            more += 1
+
+    for folder, how in served:
+        start = os.path.join(top, folder.lstrip("/"))
+        stack = [start]
+        while stack and walked < WEB_WALK_AT_MOST:
+            path = stack.pop()
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            walked += 1
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            why = can_write(path, st)
+            if stat.S_ISDIR(st.st_mode):
+                if why:
+                    note(path, "folder", why, how)
+                    continue
+                try:
+                    stack += [e.path for e in os.scandir(path)]
+                except OSError:
+                    pass
+            elif why and WEB_CODE.search(path):
+                note(path, "code", why, how)
+    return {"served": [list(s) for s in served], "accounts": sorted(accounts | groups), "found": found, "more": more,
+            "partial": walked >= WEB_WALK_AT_MOST, "config_cut": problem}
+
+
+def account_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"uid {uid}"
+
+
+def grp_name(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def web_allowed(path, cfg):
+    """integrity.web_writable_allowed names it, or a folder it is in (written on purpose)."""
+    globs = cfg["integrity"]["web_writable_allowed"]
+    p = path
+    while True:
+        if any(fnmatch.fnmatchcase(p, g) for g in globs):
+            return True
+        if p == "/":
+            return False
+        p = os.path.dirname(p)
+
+
+def web_found(r, cfg):
+    return [f for f in (r.get("web") or {}).get("found", []) if not web_allowed(f["path"], cfg)]
+
+
+def config_base(path):
+    """The config file a leftover is beside (/etc/x for /etc/x.dpkg-dist)."""
+    return next(path[:-len(s)] for s in CONFIG_PENDING + CONFIG_OLD if path.endswith(s))
+
+
+def scan(cfg, wait=WAIT_SECONDS, prev=None):
+    """A result for the state file: {"ts", "db", "packages", "findings", "other"}, or {"ts",
+    "skipped": why} when it couldn't run."""
+    now = int(time.time())
+    db = distro.package_db()
+    if not db:
+        return {"ts": now, "skipped": "no package database (rpm or dpkg) on this box"}
+    deadline = time.time() + wait
+    while True:
+        tool = busy()
+        if not tool:
+            break
+        if time.time() > deadline:
+            return {"ts": now, "skipped": f"{tool} was running all along (a package transaction)"}
+        time.sleep(60)
+    before = installed(db)
+    cmd = ["ionice", "-c", "3", *distro.verify_command(db)]          # idle disk priority, and the lowest CPU one
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=SCAN_SECONDS, preexec_fn=lambda: os.nice(19))
+    except FileNotFoundError:
+        return {"ts": now, "skipped": f"{cmd[0]}: not found"}
+    except subprocess.TimeoutExpired:
+        return {"ts": now, "skipped": f"it took more than {SCAN_SECONDS // 3600} hours"}
+    if p.returncode not in (0, 1):                   # 1: some file differs
+        return {"ts": now, "skipped": f"{' '.join(distro.verify_command(db))}: exit {p.returncode}: "
+                                      + (p.stderr.strip().splitlines() or [''])[-1][:160]}
+    # before the packages are listed again: an install meanwhile voids the walk too
+    system, entries, more = check_system(db, distro.family())
+    after = installed(db)
+    tool = busy()
+    if tool or before != after:
+        return {"ts": now, "skipped": f"{tool or 'a package transaction'} changed packages during the check"}
+    found, other = parse(p.stdout, cfg)
+    if db == "dpkg":
+        # what dpkg was told to leave out (a minimized image's path-exclude: man pages, docs) was
+        # never installed, so it isn't missing
+        filters = distro.dpkg_filters()
+        found = [f for f in found if not (f["kind"] == "missing" and distro.dpkg_excluded(f["path"], filters))]
+    for f in found[:OWNERS_AT_MOST]:
+        f["package"] = owner(db, f["path"])
+        judge_mode(db, f)
+    packages = len([x for x in after if x.strip()]) if after is not None else None
+    r = {"ts": now, "db": db, "packages": packages, "findings": found, "other": other}
+    if cfg["integrity"]["sums"]:
+        sums_found, r["sums"], r["listed"] = check_sums(cfg, prev)
+        found += sums_found
+    found += system
+    r["system"] = {"entries": entries, "more": more}
+    r["configs"] = config_leftovers()
+    r["web"] = web_writable()
+    return r
+
+
+def state_path():
+    return os.path.join(util.state_dir("integrity"), "last.json")
+
+
+def allowed(f, cfg):
+    """integrity.allow quiets package files known to differ, integrity.system_allow system files
+    and folders known to be open to others; a hash list's findings, never."""
+    key = "system_allow" if f.get("system") else "allow"
+    return not f.get("list") and any(fnmatch.fnmatchcase(f["path"], g) for g in cfg["integrity"][key])
+
+
+def pending(r, cfg, key="pending"):
+    """The config leftovers of a kind that integrity.allow doesn't name."""
+    return [p for p in (r.get("configs") or {}).get(key, [])
+            if not any(fnmatch.fnmatchcase(p, g) for g in cfg["integrity"]["allow"])]
+
+
+def counted(r, cfg):
+    return [f for f in r.get("findings", []) if not allowed(f, cfg) and not f.get("tighter")]
+
+
+def tighter(r, cfg):
+    return [f for f in r.get("findings", []) if not allowed(f, cfg) and f.get("tighter")]
+
+
+def described(f):
+    if f.get("system"):
+        return f"{'; '.join(f['what'])} (a system {f['system']}: root's alone)"
+    if f["kind"] == "missing":
+        return "missing" + (f"; listed in {f['list']}" if f.get("list") else "")
+    if f.get("list"):
+        what = {"changed": "content changed" if f["what"] == ["content"] else f["what"][0],
+                "unlisted": f"{f['what'][0]}, not in the list",
+                "unsafe": f["what"][0], "bad list": f["what"][0], "relisted": f["what"][0]}[f["kind"]]
+        where = ("" if f["path"] == f["list"] else f"; checked for {f['list']}" if f["kind"] == "unsafe"
+                 else f"; {f['list']}" if f["kind"] == "unlisted" else f"; listed in {f['list']}")
+        return what + where
+    if f.get("modes"):
+        now, was = f["modes"]
+        rest = [w for w in f["what"] if w != "mode"]
+        return f"mode {now:04o}, packaged {was:04o}" + (f"; {', '.join(rest)} changed" if rest else "")
+    return f"{', '.join(f['what'])} changed"
+
+
+def when(ts, fmt="%d %b %H:%M"):
+    return datetime.datetime.fromtimestamp(ts).strftime(fmt)
+
+
+def report(r, prev, cfg):
+    if "skipped" in r:
+        return [f"{when(r['ts'])}: not checked: {r['skipped']}"]
+    before = {f["path"] for f in (prev or {}).get("findings", [])}
+    system = r.get("system")
+    lines = [f"checked {when(r['ts'])} with {r['db']}: {r.get('packages') or '?'} packages"
+             + (f", {r['listed']} files in {len(r.get('sums') or {})} list(s)" if "listed" in r else "")
+             + (f", {system['entries']} files and folders in system folders" if system else "")]
+    shown, notes = counted(r, cfg), tighter(r, cfg)
+    if not shown and not (system or {}).get("more"):
+        said = ["every program and library as its package installed it"] \
+            + (["every listed file as its list says"] if "listed" in r else []) \
+            + (["every system folder and file root's alone"] if system else [])
+        lines.append(said[0] if len(said) == 1 else ", ".join(said[:-1]) + ", and " + said[-1])
+    for level, f in [("FAIL" if f["kind"] in FAILS else "warn", f) for f in shown] + [("note", f) for f in notes]:
+        lines.append(f"{level:<5} {f['path']}" + ("  (new)" if prev and f["path"] not in before else ""))
+        lines.append(f"      {described(f)}" + ("; tighter, not counted" if level == "note" else "")
+                     + (f"; package {f['package']}" if f.get("package") else "")
+                     + ("; a config file" if f.get("config") else ""))
+    waiting = pending(r, cfg)
+    if len(waiting) > CONFIG_SHOWN:
+        lines.append(f"warn  {len(waiting) - CONFIG_SHOWN} more package config files waiting than are shown here")
+    for p in waiting[:CONFIG_SHOWN]:
+        lines.append(f"warn  {p}")
+        lines.append(f"      the package's newer config, beside {config_base(p)} (changed, so not replaced): "
+                     "diff them, keep what you want, then remove it")
+    w = r.get("web") or {}
+    shown = web_found(r, cfg)
+    for f in shown[:WEB_SHOWN]:
+        lines.append(f"warn  {f['path']}")
+        what = "a folder: " + f["why"] + ", and so whatever is in it" if f["kind"] == "folder" else "code: " + f["why"]
+        lines.append(f"      {what}; served by {f['via']} (the web server's accounts: {', '.join(w['accounts'])}); "
+                     "integrity.web_writable_allowed if it writes there on purpose")
+    if len(shown) > WEB_SHOWN or w.get("more"):
+        lines.append(f"warn  and {len(shown) - min(len(shown), WEB_SHOWN) + w.get('more', 0)} more the web servers' "
+                     f"accounts can change")
+    if w.get("partial"):
+        lines.append(f"note  the served folders hold more than {WEB_WALK_AT_MOST:,} entries: the rest wasn't looked at")
+    if w.get("config_cut"):
+        lines.append(f"warn  not all of the web servers' config was read ({w['config_cut']}): what the rest serves "
+                     "wasn't looked at")
+    for p in pending(r, cfg, "old")[:CONFIG_SHOWN]:
+        lines.append(f"note  {p}")
+        lines.append(f"      an old copy an upgrade kept of {config_base(p)}: remove it once it isn't needed; not counted")
+    if (system or {}).get("more"):
+        lines.append(f"FAIL  and {system['more']} more in system folders that aren't root's alone "
+                     f"(the first {SYSTEM_AT_MOST} are kept)")
+    for key, system_only in (("allow", False), ("system_allow", True)):
+        n_allowed = len([f for f in r.get("findings", []) if allowed(f, cfg) and bool(f.get("system")) == system_only])
+        if n_allowed:
+            lines.append(f"allowed (integrity.{key}): {n_allowed}")
+    if r.get("other"):
+        lines.append(f"not checked: {r['other']} (lines {r['db']} wrote that name no file, or a file it couldn't read)")
+    return lines
+
+
+def verdict(cfg, now=None):
+    problem = settings_problem(cfg)
+    if problem:
+        return 2, f"fail: {problem}"
+    if not cfg["integrity"]["enabled"]:
+        return 0, "ok: not configured"
+    st = util.read_json(state_path(), None)
+    if not isinstance(st, dict) or not st.get("last"):
+        return 1, "warn: no check yet (sudo hb integrity scan; hb-integrity.timer)"
+    now = now or time.time()
+    r = st["last"]
+    good = st.get("good") or (r if "skipped" not in r else None)
+    if good is None or now - good["ts"] > SCAN_WARN_DAYS * 86400:
+        why = f": {r['skipped']}" if "skipped" in r else ""
+        return 1, f"warn: no check since {when(good['ts'], '%d %b') if good else 'ever'}{why}"
+    shown = counted(good, cfg)
+    changed = [f for f in shown if f["kind"] in FAILS]
+    missing = [f for f in shown if f["kind"] == "missing"]
+    relisted = [f for f in shown if f["kind"] == "relisted"]
+    more = (good.get("system") or {}).get("more", 0)
+    text = f"checked {when(good['ts'], '%d %b')}, {good.get('packages') or '?'} packages" \
+        + (f", {good['listed']} listed files" if "listed" in good else "")
+    if changed or more:
+        first = changed[:3]
+        pkg = [f"{f['path']}" + (f" ({f['package']})" if f.get("package") else "")
+               for f in first if not f.get("list") and not f.get("system")]
+        listed = [f"{f['path']} ({described(f)})" for f in first if f.get("list")]
+        system = [f"{f['path']} {' and '.join(f['what'])}" for f in first if f.get("system")]
+        parts = ([f"changed since installed: {', '.join(pkg)}"] if pkg else []) + listed \
+            + ([f"not root's alone: {', '.join(system)}"] if system else [])
+        rest = len(changed) - len(first) + more
+        if not parts:                                    # the ones kept are allowed, those past them weren't kept
+            parts, rest = [f"{more} files and folders in system folders aren't root's alone"], 0
+        return 2, "fail: " + "; ".join(parts) + (f" and {rest} more" if rest else "") + f" ({text}; sudo hb integrity)"
+    if missing:
+        noun = "file" if any(f.get("list") for f in missing) else "package file"
+        return 1, f"warn: {len(missing)} {noun}{'' if len(missing) == 1 else 's'} missing, e.g. {missing[0]['path']} ({text})"
+    if relisted:
+        return 1, f"warn: {relisted[0]['path']}: {relisted[0]['what'][0]}, its files match it ({text})"
+    writable = web_found(good, cfg)
+    past = (good.get("web") or {}).get("more", 0)          # past those kept: unjudged, so counted (Codex 10 Dec)
+    if (good.get("web") or {}).get("config_cut") and not writable and not past:
+        return 1, (f"warn: not all of the web servers' config was read ({good['web']['config_cut']}), so not all "
+                   f"they serve was looked at ({text}; sudo hb integrity)")
+    if writable or past:
+        n = len(writable) + past
+        first = (f"{writable[0]['path']} ({writable[0]['why']})" if writable
+                 else f"{past} things past the {WEB_AT_MOST} kept")
+        return 1, (f"warn: the web server can change what it serves: {first}"
+                   + (f" and {n - 1} more" if n > 1 else "")
+                   + f" ({text}; sudo hb integrity; integrity.web_writable_allowed for what it writes on purpose)")
+    waiting = pending(good, cfg)
+    if waiting:
+        return 1, (f"warn: {len(waiting)} package config file{'' if len(waiting) == 1 else 's'} waiting to be "
+                   f"merged, e.g. {waiting[0]} beside {config_base(waiting[0])} ({text}; sudo hb integrity)")
+    return 0, "ok: every program and library as installed" \
+        + (", system folders root's alone" if "system" in good else "") + f" ({text})"
+
+
+def do_scan(cfg, quiet=False):
+    st = util.read_json(state_path(), {}) or {}
+    r = scan(cfg, prev=st.get("good"))
+    if "skipped" in r:
+        st["last"] = r                                   # the last good result stays, as "good"
+    else:
+        st = {"prev": st.get("good"), "good": r, "last": r}
+    util.write_json(state_path(), st)
+    if not quiet:
+        print("\n".join(report(r, st.get("prev"), cfg)))
+    return verdict(cfg)[0]
+
+
+def main(argv):
+    verb = argv[1] if len(argv) > 1 else "show"
+    if verb in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if os.geteuid() != 0:
+        print("error: run with sudo", file=sys.stderr)
+        return 2
+    cfg = config.load()
+    if verb == "check":
+        rc, line = verdict(cfg)
+        print(line)
+        return rc
+    if verb not in ("show", "scan"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    problem = settings_problem(cfg)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
+    if not cfg["integrity"]["enabled"]:
+        print("not configured (integrity.enabled is false)")
+        return 0
+    if verb == "scan":
+        return do_scan(cfg, quiet="--quiet" in argv[2:])
+    st = util.read_json(state_path(), None)
+    if not isinstance(st, dict) or not st.get("last"):
+        print("no check yet: sudo hb integrity scan")
+        return 1
+    if "skipped" in st["last"]:
+        print("\n".join(report(st["last"], None, cfg)))
+    if st.get("good"):
+        print("\n".join(report(st["good"], st.get("prev"), cfg)))
+    return verdict(cfg)[0]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

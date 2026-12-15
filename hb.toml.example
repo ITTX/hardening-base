@@ -5,7 +5,8 @@
 
 [harden]
 remove_accounts = []          # e.g. ["fedora"]: the cloud image's default user
-remove_files = []             # files or folders, e.g. ["/etc/sudoers.d/90-cloud-init-users"]
+remove_files = []             # files or folders, e.g. ["/etc/sudoers.d/90-cloud-init-users"]; a sudo file
+                              # goes only once sudo by code (admins) can take over for whoever runs apply
 permit_root_login = ""        # "no" to forbid root over SSH
 sysctl = []                   # "key = value"; * matches any one name, e.g.
                               # ["net.ipv4.conf.*.send_redirects = 0", "kernel.yama.ptrace_scope = 1"]
@@ -21,7 +22,7 @@ admin_sudo_shared = true      # true: one code opens sudo for all of the admin's
                               # SSH connection ride on it); false: only in the terminal it was typed in
 admin_groups = []             # groups the admins are put in, e.g. ["systemd-journal"] to read the journal
 admin_not_in = []             # groups they must never be in, e.g. ["docker", "microk8s"]: root without sudo
-admin_shell = "/bin/bash"
+admin_shell = "/bin/bash"     # the login shell of the admin accounts hb makes
 nopasswd_allowed = []         # NOPASSWD rules accepted as written (spaces don't count), e.g. a service's one
                               # helper; only root may be able to change what they run. Any other fails
 
@@ -54,33 +55,69 @@ urls = []                     # sites that must answer over verified TLS (status
 mounts = []                   # mount points that must be mounted
 registry = ""                 # e.g. "http://localhost:32000/v2/"
 asterisk_container = ""       # checks trunk registrations; busy.d checks calls
-disk_warn_pct = 80
-disk_fail_pct = 90
+disk_warn_pct = 80            # a filesystem this full warns
+disk_fail_pct = 90            # this full fails
 reboot_fail_days = 7          # a newer kernel waiting this long counts as a failure
 cert_warn_days = 14           # warn when a site's certificate expires sooner
 nvme_wear_warn_pct = 80       # warn when an NVMe drive reports this much wear
 pod_grace_minutes = 15        # a pod or node not Ready counts as down only after this long (a deploy, a
                               # move, a machine's reboot); a Job's pods are judged by the Job
+units_ignore = []             # globs: systemd units known to fail, not counted, e.g. ["cloud-init-main.service"]
+                              # (a failed unit warns until it runs well again; hb's own, hb-*, have their checks)
+listings_allowed = ["/usr/share/apache2/icons", "/usr/share/httpd/icons", "/home/*/public_html"]
+                              # globs: folders, locations or config files a web server is meant to list
+                              # (Apache's Options Indexes, nginx's autoindex on: the rest warns)
+release_warn_days = 90        # warn this long before the release's end of support (it fails after)
+obsolete_allowed = []         # globs: installed packages no repository has any more, kept on purpose
+mac = "enforcing"             # SELinux or AppArmor at least this: "enforcing", "permissive" or "off"
+                              # (a box that runs with it off or permissive on purpose says so here)
 
 [certs]
 # hb certs: certificates and revocation lists that run out (hb certs status). Nothing here: not managed.
 files = []                    # globs of certificate files, PEM or DER; every certificate in them counts,
                               # e.g. ["/etc/letsencrypt/live/*/cert.pem", "/etc/pki/my-ca/certs/ca.crt"]
 crls = []                     # CRLs, files or http(s) URLs, e.g. ["http://crl.example.com/ca.crl"]
-warn_days = 21
-fail_days = 7
+warn_days = 21                # a certificate that runs out within this many days warns
+fail_days = 7                 # within this many (or already) fails
 crl_warn_days = 3             # less than this to a CRL's next update warns; less than a day fails
 crl_max_age_hours = 0         # a CRL signed longer ago than this warns (whatever signs it stopped); 0: off
 cert_manager = false          # cert-manager's Certificates in the cluster (microk8s): not Ready, or expiring
 
+[audit]
+# hb audit: evidence for an auditor. Every 6 hours (hb-audit.timer) it notes the day's facts (logins,
+# sudo, refused access, bans, boots, hb's jobs, each check's day); on the 1st it seals last month's
+# report in /var/lib/hb/audit/<YYYY-MM>.md. hb audit report shows this month so far.
+enabled = false               # true: the notes and the monthly report (add hb-audit to install.timers)
+controls = "iso27001"         # name ISO/IEC 27001:2022 Annex A controls; "" leaves them out
+keep_days = 400               # day records kept
+title = ""                    # the report's heading; empty: the host name
+
+[integrity]
+# hb integrity: every installed program and library checked against its package (rpm -Va, or dpkg
+# --verify), nightly (hb-integrity.timer, 02:30). A changed one fails, a missing one warns. So does
+# anything in /etc, /usr, /boot (and /, /var, /root themselves) that someone besides root could change.
+enabled = false               # true: the nightly check (add hb-integrity to install.timers)
+allow = ["/boot/efi", "/boot/efi/*"]   # globs: files known to differ (the EFI partition is vfat: no modes), and
+                              # config files left by an upgrade known to stay (/etc/x.dpkg-dist, .rpmnew, ...)
+config_files = false          # true: changed config files count too (hb inventory notes them already)
+sums = []                     # SHA-256 lists for programs no package has, e.g. ["/etc/app/bin.sha256"], as
+                              # `sha256sum /opt/app/bin/*` writes them: each file must match, every file in
+                              # those folders be listed, and the lists and folders be root's alone
+system_allow = []             # globs: files and folders in system folders known to be someone else's or open
+                              # to a group (what distributions ship that way passes as shipped)
+web_writable_allowed = []     # globs: folders a web server serves AND writes on purpose (a folder covers what's
+                              # in it), e.g. ["/var/www/site/cache", "/var/www/site/wp-content/uploads"]; the rest
+                              # of what it serves must be safe from its own account (Apache, nginx, PHP-FPM)
+
 [secrets]
 # hb secrets: private keys, passwords and tokens someone besides their owner can read (nightly,
 # hb-secrets.timer; hb secrets shows the last scan). It never changes a file.
-enabled = false
+enabled = false               # true: the nightly scan (add hb-secrets to install.timers)
 paths = ["/etc", "/opt", "/srv", "/root", "/home", "/var", "/usr/local", "/tmp", "/mnt", "/media"]
+                              # walked, each on its own filesystem (other mounts only when listed)
 skip = ["/var/lib/containerd", "/var/lib/docker", "/var/lib/containers", "/var/lib/snapd", "/var/snap",
         "/var/cache", "/var/log", "/var/lib/rpm", "/var/lib/dpkg", "/var/lib/apt", "/var/lib/dnf",
-        "/var/lib/kubelet"]   # a path listed in paths is walked even when this covers it
+        "/var/lib/kubelet"]   # never walked (big, and no one's secrets); a path listed in paths is walked even so
 allow = []                    # globs: files meant to be readable by others (shown, not counted)
 names = []                    # more file names that are secrets, e.g. ["*.token"]
 markers = []                  # more content that is a secret (regular expressions)
@@ -89,7 +126,7 @@ max_kb = 64                   # files up to this size are read for their content
 archive_mb = 50               # tar, tgz, zip up to this size have their members looked at
 
 [snapshot]
-dir = "/.hb-snapshots"
+dir = "/.hb-snapshots"        # where the snapshots live, on the btrfs root filesystem
 keep_days = 14                # hb snapshot check warns about older ones. A snapshot keeps everything
                               # deleted after it on the same disk: on a busy disk, 1 or 2
 
@@ -114,16 +151,21 @@ smartd = false                # true: install smartd and have it report through 
 repo = ""                     # e.g. "/mnt/backup/restic"; nothing runs while empty. Or S3:
                               # "s3:https://s3.<region>.amazonaws.com/<bucket>/hb", with the
                               # credentials restic finds itself (on EC2: the instance role)
+elsewhere = ""                # with repo empty: what backs this box's disk up instead, e.g. "the provider's
+                              # nightly backups". hb backup's check names it, and hb dump's counts the dumps as backed
+                              # up with the disk (make the provider's backup come after the dumps: hb-dump.timer, 03:30)
 password_file = "/etc/hb/secrets/restic-password"   # created by hb backup init
 require_mount = ""            # e.g. "/mnt/backup": refuse to run unless this is mounted
 paths = []                    # e.g. ["/etc", "/root", "/home", "/usr/local", "/var/lib/hb"]
 exclude = []                  # restic patterns, e.g. ["/home/*/.cache", "node_modules"]
 exclude_if_present = [".hb-nobackup"]   # skip the contents of folders holding this file
-keep_daily = 7
-keep_weekly = 5
-keep_monthly = 12
+keep_daily = 7                # snapshots kept: the last one of each of this many days,
+keep_weekly = 5               # of this many weeks,
+keep_monthly = 12             # and of this many months (restic forget --keep-*)
 warn_hours = 26               # warn when the last good backup is older
 fail_hours = 50               # fail (SMS) when it is older: two nights missed
+repo_warn_pct = 80            # a repository that is a folder (a disk, a share): warn when its disk is this full
+repo_fail_pct = 95            # fail when this full: the next backup may not fit
 read_data_percent = 10        # share of the data read back in the first week of each month
 restic_version = ""           # "": the restic on PATH (dnf install restic). A version such as
                               # "0.19.1": hb install puts restic's own release at /usr/local/bin/restic
@@ -133,15 +175,26 @@ restic_sha256 = ""            # SHA-256 of restic_<version>_linux_<amd64|arm64>.
                               # release's SHA256SUMS (check its signature: restic's install docs)
 dumps = []                    # hb dump: databases dumped before each backup, by their own tools
                               # (rules: see the end of [backup]; list /var/lib/hb in paths)
-dumps_ignore = []             # hb dump: database images that need no dump (a cache: ["redis"]).
-                              # A container from a database's image (postgres, mysql, mariadb, mongo,
-                              # redis, ...) that no rule dumps and this doesn't name makes the check warn
+dumps_auto = []               # hb dump: ["postgres", "mysql", "redis"]: every one hb finds, dumped by its
+                              # own rules: the box's own servers (Postgres as its own account, MySQL and
+                              # MariaDB as root by its socket login or /root/.my.cnf, Redis and Valkey by
+                              # the requirepass in their config), and containers from the official images
+                              # (by their POSTGRES_PASSWORD, MARIADB_ROOT_PASSWORD or MYSQL_ROOT_PASSWORD,
+                              # REDIS_PASSWORD), in docker, podman or the cluster. hb dump help says more
+dumps_ignore = []             # hb dump: databases that need no dump (a cache: ["redis"]): images, or a
+                              # server on the box (postgres, mariadb, mysql, redis, valkey). A database
+                              # nothing dumps and this doesn't name makes the check warn: a server on the
+                              # box, or a container from a database's image (postgres, mysql, mongo, ...)
 dumps_max_mb = 10240          # all of one run's dumps together; a dump also stops before the disk
                               # has under 10% free (a stopped dump has failed)
+# A box without hb backup (repo = "") still gets its dumps in /var/lib/hb/dumps from hb-dump.timer
+# (nightly, 03:30): add it to install.timers. Once repo is set, hb backup dumps first instead.
 # hb dump's rules, instead of dumps = [] above: one [[backup.dumps]] table each, here, after every
-# other [backup] key. Every running container, on any node, from a rule's images is dumped into
-# /var/lib/hb/dumps/<namespace>/<pod>/<container>.sql; with each, every database the container
-# lists, into .../<container>/<database>.sql. sudo hb dump list shows what is found.
+# other [backup] key. Every running container from a rule's images, in the cluster (on any node)
+# or in docker or podman, is dumped into /var/lib/hb/dumps/<namespace>/<pod>/<container>.sql (or
+# _docker/<name>.sql, _podman/<name>.sql); with each, every database the container lists, into
+# .../<container>/<database>.sql. A rule for an image takes over from dumps_auto for it.
+# sudo hb dump list shows what is found.
 #
 # # Postgres (the official image): every database, then the roles
 # [[backup.dumps]]
@@ -163,7 +216,7 @@ dumps_max_mb = 10240          # all of one run's dumps together; a dump also sto
 [restore]
 # hb restore drill (quarterly, hb-restore.timer): random files from the newest snapshot,
 # restored and compared byte for byte with the live ones that haven't changed since.
-sample_files = 200
+sample_files = 200            # random files each drill restores and compares
 max_file_mb = 200             # bigger files aren't picked
 must_have = ["/etc/hb/hb.toml", "/var/lib/hb/state"]   # the drill fails if a snapshot lacks one
 drill_days = 92               # the check warns a week after this
@@ -176,21 +229,24 @@ dumps = []                    # Postgres dumps (as hb dump status names them) th
 [rebuild]
 # hb rebuild sets up a fresh box from the newest snapshot; it only ever adds what's missing.
 files = ["/etc/yum.repos.d/*.repo", "/etc/pki/rpm-gpg/*", "/etc/docker/daemon.json", "/usr/local/bin/*", "/usr/local/sbin/*"]
+                              # copied from the snapshot where the box has none (repositories, their keys, ...)
 data = []                     # empty: backup.paths without /etc, /usr/local and hb's own state
 skip_namespaces = ["kube-system", "kube-public", "kube-node-lease", "ingress", "cert-manager",
                    "container-registry", "metallb-system", "observability"]   # microk8s' own
 
 [inventory]
 # hb inventory writes the state dump before each backup and notes what changed since the
-# one before (hb inventory drift; the digest lists the last 24 hours).
+# one before (hb inventory drift; the digest lists the last 24 hours). A box without hb backup
+# gets the same from hb-inventory.timer (nightly, 05:45): add it to install.timers.
 drift_ignore = []             # regexes, e.g. "^k8s changed: default/Secret/" for renewing certificates
 
 [disk]
 # hb disk: the biggest folders, what grew, and big folders nobody touched (hb-disk.timer, Sundays).
-show_gb = 2
+show_gb = 2                   # folders this big or bigger are listed
 stale_roots = ["/home", "/root", "/srv", "/opt", "/var/tmp", "/var/lib/hb/backup"]
+                              # where a big folder nobody has touched is worth a mention
 stale_days = 30               # no file inside changed for this long
-stale_gb = 1
+stale_gb = 1                  # and this big or bigger count as untouched
 stale_ignore = []             # globs: kept on purpose, e.g. "/srv/app/recordings"
 skip = []                     # folders never walked (hb's snapshots never are)
 
@@ -198,23 +254,25 @@ skip = []                     # folders never walked (hb's snapshots never are)
 dry_run = true                # report only; set false once the reports look right
 users = []                    # whose ~/.cache to clean
 project_roots = []            # where to look for idle git repos
-idle_days = 14
-venv_idle_days = 90
+idle_days = 14                # a project untouched this long has its build output removed
+venv_idle_days = 90           # and its .venv after this long
 build_dirs = ["target", "build", "dist", "__pycache__", ".pytest_cache", ".mypy_cache", "cmake-build-*", "node_modules"]
-cache_idle_days = 30
+                              # git-ignored folders that count as build output
+cache_idle_days = 30          # cache entries untouched this long go
 docker = false                # true: prune stopped containers, old unused images, build cache
-docker_container_days = 7
-docker_image_days = 14
-docker_build_cache = "15GB"
+docker_container_days = 7     # stopped containers older than this go
+docker_image_days = 14        # unused images older than this go
+docker_build_cache = "15GB"   # build cache above this goes
 heavy_weekday = 6             # docker cleanup day once live: 1 = Monday ... 7 = Sunday
 # The image registry is only measured: its size is in the report, and the check warns past registry_warn.
 registry_dir = "/var/snap/microk8s/common/default-storage/container-registry-registry-claim-*"
-registry_warn = "10GB"
+                              # the local image registry's folder, measured only; "": none
+registry_warn = "10GB"        # the check warns past this size
 
 [wg]
-interface = "wg0"
+interface = "wg0"             # the interface's name
 address = ""                  # the server's tunnel address, e.g. "10.77.0.1/24"; empty: not managed
-port = 51820
+port = 51820                  # the UDP port your PCs connect to
 endpoint = ""                 # the name your PCs dial, e.g. "vpn.example.com"
 peers = []                    # "NAME ADDRESS PUBLIC-KEY", the key from the PC's WireGuard app, e.g.
                               # ["desk 10.77.0.2 <44 characters ending in =>"]
@@ -222,7 +280,10 @@ peers = []                    # "NAME ADDRESS PUBLIC-KEY", the key from the PC's
 [fw]
 revert_minutes = 5            # unconfirmed changes go back after this long
 
-# One table per zone hb fw manages; zones not listed stay as they are.
+# One table per zone hb fw manages; zones not listed stay as they are. firewalld only: hb fw fails
+# while ufw is switched on as well. On Debian and Ubuntu firewalld starts as it's installed, its
+# public zone letting in ssh alone: set the zones here first, then apt-get install -y firewalld &&
+# hb fw apply (hb fw export public shows a zone as it stands, in this form).
 # [fw.zones.public]
 # services = ["ssh", "http", "https", "wireguard"]
 # rules = ["5060/udp from 192.0.2.0/27"]     # PORT/PROTO from NETWORK
@@ -244,7 +305,22 @@ keys = []                     # "USER TYPE KEY [COMMENT]", e.g. "alice ssh-ed255
                               # empty: hb ssh manages nothing
 codes = false                 # true: key, then a 6-digit code (hb totp) from the internet
 key_only_from = []            # networks where the key alone is enough, e.g. ["10.77.0.0/24"]
+forwarding = true             # false: no agent, TCP, X11 or socket forwarding, for a box running code nobody
+                              # reviewed (a build machine); nobody can then ssh -J through this box
 revert_minutes = 5            # an unconfirmed change undoes itself after this
+
+[report]
+# Another box's hb watch reads this box's checks: hb ssh makes the account hb-report, whose shell prints
+# them and nothing else; its key is the watching box's, from its address only. No SMS route needed here.
+key = ""                      # the line `sudo hb watch key` prints on the watching box; empty: no account
+from = []                     # the watching box's own address(es), as this box sees them, e.g. ["198.51.100.10/32"]
+
+[watch]
+# Boxes whose checks this box reads (hb watch, every 15 minutes with hb status): one line each,
+# watch.<box>, the worst of its checks, texted through this box's route. Each box needs [report].
+boxes = []                    # e.g. [{ name = "build-1", address = "198.51.100.20",
+                              #         host_key = "ssh-ed25519 AAAA..." }]  (its /etc/ssh/ssh_host_ed25519_key.pub)
+stale_minutes = 45            # no answer this long, or its results this old: a fail (less: a warn)
 
 [totp]
 issuer = ""                   # the name the authenticator app shows; default: the short host name
@@ -259,10 +335,10 @@ note = ""                     # top of the kit page: where the provider login is
 [fail2ban]
 # fail2ban's sshd jail (the other jails stay yours); apply installs fail2ban where it's missing.
 # A banned address gets "Connection refused", and its open SSH sessions are cut.
-enabled = false
+enabled = false               # true: hb manages the sshd jail; false: apply takes hb's files out again
 maxretry = 5                  # this many failures within findtime_minutes ban the address
-findtime_minutes = 10
-bantime_minutes = 60
+findtime_minutes = 10         # the window maxretry counts failures in
+bantime_minutes = 60          # how long a ban lasts
 mode = "aggressive"           # the sshd filter's mode: normal, ddos, extra or aggressive
 known_days = 1                # an address that logged in this recently is never banned (0: off)
 notify_days = 30              # an SMS when the jail bans an address that logged in this recently (0: off)
@@ -273,13 +349,16 @@ ignoreip = []                 # never banned: fixed addresses or networks, e.g. 
 # Open 445/tcp in the WireGuard zone first: add "445/tcp" to fw.zones.<zone>.ports.
 user = ""                     # e.g. "you"; empty: hb share manages nothing
 shares = []                   # "NAME PATH", e.g. "workspaces ~/workspaces"; ~ is the user's home
+accept_sources_allowed = []   # networks a firewalld zone that accepts everything may hold as sources, such as
+                              # a cluster's pods and services: ["10.1.0.0/16", "10.152.183.0/24"]; smbd's own
+                              # address lists keep them out, so the firewall item asks those to be in place
 
 [webshell]
 # Your shell in a browser, over WireGuard (http://<wg address>:<port>). Open 7681/tcp in the
 # WireGuard zone first. Public mode is optional: `hb webshell open 2h` publishes host through
 # the cluster's ingress for that long, then closes by itself.
 user = ""                     # whose shell; empty: hb webshell manages nothing
-port = 7681
+port = 7681                   # where it listens, on the WireGuard address
 host = ""                     # public name, e.g. "shell.example.org" (a DNS record to this server); empty: WireGuard only
 ingress_from = []             # where the ingress connects from (the pod network), e.g. ["10.1.0.0/16"]
 ingress_class = "public"      # the cluster's ingress class
@@ -289,10 +368,15 @@ middlewares = ""              # traefik router.middlewares annotation, e.g. "def
 max_hours = 12                # the longest window hb webshell open allows
 
 [upgrade]
-# Nightly at 04:30 (hb-upgrade.timer, add it to install.timers), retried every 30 minutes until
+# Nightly at start (hb-upgrade.timer, add it to install.timers), retried every 30 minutes until
 # window_end while the box is busy: a snapshot, dnf upgrade, then snap refresh and a reboot only when idle.
-enabled = false
-window_end = "07:00"
+# Debian, Ubuntu: unattended-upgrades installs (its own settings choose what), hb looks at what it did and
+# reboots when idle; release, security_only, repos, extra and after are dnf's, and no snapshot is taken.
+# hb upgrade apply moves apt-daily-upgrade.timer to 45 minutes before start (a drop-in), so what it
+# installs is seen, and rebooted for, the same night.
+enabled = false               # true: the nightly run below; false: only the snaps' hold
+start = "04:30"               # another start or end: hb install gives the timer those times (a drop-in)
+window_end = "07:00"          # the same day as start
 snaps = []                    # snaps whose auto-refresh is held and done here instead, e.g. ["microk8s", "snapd", "core22"];
                               # with enabled = false only the hold: they refresh when you refresh them
 refresh_snaps = true          # false: the snaps are only held, never refreshed here (you refresh them)
@@ -300,6 +384,8 @@ release = ""                  # "": the distribution's choice. "latest": the new
                               # passed as --releasever, never another major version (Amazon Linux 2023 stays on its
                               # release otherwise); or one release, e.g. "2023.12.20261102"
 security_only = false         # true: security advisories only (dnf upgrade --security)
+bug_fixes = false             # Debian, Ubuntu: true lets unattended-upgrades take the release's bug fixes
+                              # (<codename>-updates) too, not only its security updates (hb's own apt.conf.d file)
 repos = []                    # only these repositories, e.g. ["amazonlinux"]; []: every enabled one
 extra = []                    # after it, these packages take every update from their repository (all, not only
                               # security ones: one like a COPR publishes no advisories); only these names, and only
@@ -321,6 +407,9 @@ force_after_days = 0          # 0: never reboot while busy; N: reboot anyway onc
 idle_minutes = 60             # typing in any terminal or the web shell within this long
 max_load = 2.0                # 5-minute load average
 processes = ["make", "cargo", "rustc", "cc1", "cc1plus", "go", "gradle", "mvn", "npm", "pytest", "buildkitd", "dnf", "rpm"]
+                              # a running one of these: busy (a build, a package tool)
+ports = []                    # local TCP ports: busy while a client is connected to one, e.g. [1234] for a
+                              # build server (drop its process from processes, or the box is always busy)
 
 [digest]
 # The morning summary (hb-digest.timer, 06:45). Reminders show in it and in the banner from their date on.

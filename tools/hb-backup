@@ -18,8 +18,8 @@
 # needs to know, into /var/lib/hb/state: installed packages, snaps, accounts,
 # firewall zones, enabled units, disks, Docker containers and, with microk8s,
 # its add-ons and every object (secrets included; the repository is encrypted).
-# Then hb dump run dumps the databases backup.dumps names into /var/lib/hb/dumps
-# (a failed dump is noted there and in hb dump check, and the backup goes on).
+# Then hb dump run dumps the databases backup.dumps and backup.dumps_auto name into
+# /var/lib/hb/dumps (a failed dump is noted there and in hb dump check, and the backup goes on).
 #
 # The repository is a folder (backup.repo = "/mnt/backup/restic", with require_mount
 # for a share) or anything restic reaches, such as S3:
@@ -35,10 +35,14 @@
 # or something left out that isn't in backup.exclude makes check warn. A path with
 # another listed path below it on a different filesystem is read live, both of them.
 #
+# A repository that is a folder sits on a disk that fills: check warns from repo_warn_pct
+# full (80) and fails from repo_fail_pct (95), where the next backup may not fit; whatever
+# else shares the disk counts too.
+#
 # Config ([backup] in hb.toml): repo, password_file, require_mount, paths,
 # exclude, exclude_if_present, keep_daily, keep_weekly, keep_monthly,
-# warn_hours, fail_hours, read_data_percent, restic_version, restic_sha256, dumps,
-# dumps_ignore, dumps_max_mb (the last three are hb dump's).
+# warn_hours, fail_hours, repo_warn_pct, repo_fail_pct, read_data_percent, restic_version, restic_sha256, dumps,
+# dumps_auto, dumps_ignore, dumps_max_mb (the last four are hb dump's).
 # Nothing happens while repo is "".
 #
 # The password file is the only key to the repository. Keep a copy away from
@@ -112,7 +116,7 @@ dump_state() { "$HB_ROOT/hb" inventory run >/dev/null || log "state dump incompl
 
 # hb dump writes the databases' dumps into /var/lib/hb/dumps; one that failed is in its check.
 dump_databases() {
-  [ -n "$(cfg backup.dumps)" ] || return 0
+  [ -n "$(cfg backup.dumps)$(cfg backup.dumps_auto)" ] || return 0
   "$HB_ROOT/hb" dump run >&2 || log "database dumps incomplete (sudo hb dump status)"
 }
 
@@ -298,15 +302,38 @@ cmd_init() {
 
 hours_since() { echo $(( ($(date +%s) - $1) / 3600 )); }
 
+# How full the filesystem holding a repository that is a folder is ("81 99G"), or nothing: a
+# repository restic reaches over the network (s3:, sftp:, rest:, ...) has no disk of ours to read.
+repo_disk() {
+  local path="${REPO#local:}"                      # restic's own spelling of a folder (Codex review 10 Dec)
+  [ -d "$path" ] || return 0                       # a remote one isn't a folder (nor one not made yet)
+  df -P -h "$path" 2>/dev/null | awk 'NR == 2 {sub(/%$/, "", $5); print $5, $4}'
+}
+
 cmd_check() {
-  [ -n "$REPO" ] || { echo "ok: not configured"; return 0; }
+  if [ -z "$REPO" ]; then
+    local elsewhere; elsewhere="$(cfg backup.elsewhere)"
+    if [ -n "$elsewhere" ]; then echo "ok: by $elsewhere, not hb (backup.elsewhere)"; else echo "ok: not configured"; fi
+    return 0
+  fi
   local ok last rc warn fail h chk
   warn="$(cfg backup.warn_hours)"; fail="$(cfg backup.fail_hours)"
   ok="$(cat "$STATUS/last-ok" 2>/dev/null)"
   [ -n "$ok" ] || { echo "warn: no backup yet (hb backup init, then hb backup run)"; return 1; }
   h="$(hours_since "$ok")"
-  [ "$h" -ge "$fail" ] && { echo "fail: last good backup $h h ago"; return 2; }
-  [ "$h" -ge "$warn" ] && { echo "warn: last good backup $h h ago"; return 1; }
+  # the disk first: an old backup's warning mustn't hide a disk the next one won't fit on (Codex 10 Dec)
+  local pct free disk="" full=0
+  read -r pct free <<< "$(repo_disk)"
+  if [ -n "$pct" ]; then
+    disk="; the repository's disk is $pct% full, $free free"
+    [ "$pct" -ge "$(cfg backup.repo_warn_pct)" ] && full=1
+    [ "$pct" -ge "$(cfg backup.repo_fail_pct)" ] && full=2
+  fi
+  [ "$h" -ge "$fail" ] && { echo "fail: last good backup $h h ago${disk}"; return 2; }
+  [ "$full" = 2 ] && { echo "fail: last backup $h h ago$disk: the next one may not fit (backup.repo_fail_pct)"; return 2; }
+  [ "$h" -ge "$warn" ] && { echo "warn: last good backup $h h ago${disk}"; return 1; }
+  [ "$full" = 1 ] \
+    && { echo "warn: last backup $h h ago$disk (backup.repo_warn_pct; hb backup maintain prunes by keep_*)"; return 1; }
   read -r _ _ rc 2>/dev/null < "$STATUS/last-run"
   [ "${rc:-0}" -eq 3 ] && { echo "warn: last backup $h h ago skipped unreadable files (see $STATUS/last-run.log)"; return 1; }
   local missing left
@@ -322,7 +349,7 @@ cmd_check() {
     "") ;;
     *) [ "$(hours_since "$chk")" -gt 192 ] && { echo "warn: last backup $h h ago; repository not checked for 8 days"; return 1; } ;;
   esac
-  echo "ok: last backup $h h ago"
+  echo "ok: last backup $h h ago${disk:+ (${disk#; })}"
 }
 
 cmd_status() {

@@ -16,6 +16,7 @@ from hbkit import needs  # noqa: E402
 NEEDS = os.path.join(REPO, "lib", "hbkit", "needs.py")
 AMZN = 'NAME="Amazon Linux"\nID="amzn"\nPRETTY_NAME="Amazon Linux 2023.9"\n'
 FEDORA = 'NAME="Fedora Linux"\nID=fedora\nPRETTY_NAME="Fedora Linux 44"\n'
+UBUNTU = 'PRETTY_NAME="Ubuntu 26.04.1 LTS"\nNAME="Ubuntu"\nID=ubuntu\nID_LIKE=debian\n'
 
 
 def write(path, text="", mode=0o644):
@@ -160,6 +161,41 @@ class NeedsTest(unittest.TestCase):
         self.assertIn("missing: docker (hb health). Install: dnf install -y moby-engine; hb installs when applied: "
                       "restic (hb install apply);", out)
 
+    def test_ubuntu_asks_for_apt_s_packages_and_none_of_dnf_s_tools(self):
+        write(f"{self.root}/etc/os-release", UBUNTU)
+        self.gone("rpm", "dnf", "grubby")
+        os.unlink(f"{self.root}/usr/lib/python3.9/site-packages/dnf-plugins/needs_restarting.py")
+        rc, out = self.run_needs("check")
+        self.assertEqual(rc, 0, out)                       # no dnf, grubby or needs-restarting asked for
+        self.gone("visudo", "pgrep", "getent", "awk")
+        rc, out = self.run_needs("check")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Install: apt-get install -y libc-bin mawk procps sudo;", out)
+        self.gone("apt-get")
+        self.assertIn("apt-get (mandatory)", self.run_needs("check")[1])
+        self.settings('[health]\ncontainers = ["db"]\n[harden]\nadmins = ["alice"]\n')
+        self.gone("docker")
+        os.unlink(f"{self.root}/usr/lib64/security/pam_exec.so")
+        write(f"{self.root}/usr/lib/x86_64-linux-gnu/security/pam_exec.so")     # Debian's multiarch folder
+        rc, out = self.run_needs("list")
+        self.assertIn("What hb runs on Ubuntu 26.04.1 LTS, and the apt package each comes in.", out)
+        self.assertIn("docker.io", out)
+        self.assertNotIn("grubby", out)
+        self.assertNotIn("dnf", out.replace("dnf's", ""))
+        self.assertRegex(self.section(out, "needed: by what hb does here"), r"ok +libpam-modules +pam_exec.so")
+
+    def test_ubuntus_firewalld_is_said_to_start_as_it_s_installed(self):
+        self.settings('[fw.zones.public]\nservices = ["ssh", "https"]\n')
+        self.gone("firewall-cmd")
+        rc, out = self.run_needs("check")
+        self.assertIn("missing: firewall-cmd (hb fw). Install: dnf install -y firewalld;", out)
+        self.assertNotIn("starts as", out)                     # Fedora's and Amazon Linux's waits
+        write(f"{self.root}/etc/os-release", UBUNTU)
+        rc, out = self.run_needs("check")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Install: apt-get install -y firewalld; firewall-cmd: it starts as it's installed, letting in "
+                      "ssh alone: set [fw.zones] first, then apt-get install -y firewalld && hb fw apply;", out)
+
     def test_the_code_gate_needs_its_pam_modules(self):
         os.unlink(f"{self.root}/usr/lib64/security/pam_succeed_if.so")
         rc, out = self.run_needs("check")
@@ -278,6 +314,11 @@ class NeedsTest(unittest.TestCase):
         rc, out = self.run_needs("check")
         self.assertEqual(rc, 2, out)
         self.assertIn("missing: mdadm (hb alerts). Install: dnf install -y mdadm", out)
+        os.remove(f"{self.root}/etc/mdadm.conf")                       # Debian's and Ubuntu's place (C)
+        write(f"{self.root}/etc/mdadm/mdadm.conf", "ARRAY /dev/md0 metadata=1.2 UUID=x\n")
+        rc, out = self.run_needs("check")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("missing: mdadm (hb alerts)", out)
 
     def test_odd_settings_or_a_crash_give_one_line(self):
         # Fable review 9: never a traceback (hb install would show it as "todo")
@@ -517,6 +558,12 @@ def python_programs(text):
             if isinstance(arg, ast.Starred):         # run(*cfg["command"]): whatever hb.toml says
                 break
     names |= {os.path.basename(p) for p in PY_PATH.findall(text)}
+    if '"""Facts about the distribution' in text:      # distro.py: its commands are lists, handed out as data
+        for node in ast.walk(tree):
+            if isinstance(node, ast.List) and node.elts:
+                found = heads(node)
+                if found:
+                    names |= {n for n in found if PROGRAM.fullmatch(n)}
     return names
 
 

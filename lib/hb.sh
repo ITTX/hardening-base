@@ -35,6 +35,29 @@ keep_copy() {
   mkdir -p "$d$(dirname "$f")" && cp -a "$f" "$d$f"
 }
 
+# --- packages: the box's own tools (hbkit/distro.py decides which: dpkg's database when it's filled
+# in, else rpm's), and the per-family names hb's tools need ---------------------------------------
+distro() { python3 -IB "$HB_ROOT/lib/hbkit/distro.py" "$1"; }
+pkg_db() { distro package-db; }
+pkg_installed() {
+  case "$(pkg_db)" in
+    dpkg) [ "$(dpkg-query -W -f '${db:Status-Status}' "$1" 2>/dev/null)" = installed ] ;;
+    *) rpm -q "$1" >/dev/null 2>&1 ;;
+  esac
+}
+pkg_version() {
+  case "$(pkg_db)" in
+    dpkg) pkg_installed "$1" && dpkg-query -W -f '${Version}' "$1" 2>/dev/null ;;
+    *) rpm -q --qf '%{VERSION}' "$1" 2>/dev/null ;;
+  esac
+}
+pkg_install() {
+  case "$(pkg_db)" in
+    dpkg) DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" ;;
+    *) dnf install -y -q "$@" ;;
+  esac
+}
+
 confirm() {
   [ "$HB_YES" = 1 ] && return 0
   local answer
@@ -63,9 +86,14 @@ run_items() {
     detail="$(chk_"$item" 2>&1)"; rc=$?
     case "$verb" in
       status) printf '%-5s %-14s %s\n' "$(state_word $rc)" "$item" "$detail" ;;
-      plan)   [ $rc -eq 1 ] && printf 'would change  %-14s %s\n' "$item" "$detail" ;;
+      plan)
+        # a refusal is said as loudly as a change: a plan that leaves it out reads as "all will be done"
+        if [ $rc -eq 1 ]; then printf 'would change  %-14s %s\n' "$item" "$detail"
+        elif [ $rc -ge 2 ]; then printf 'cannot        %-14s %s\n' "$item" "$detail"; fi ;;
       apply)
-        if [ $rc -eq 1 ]; then
+        if [ $rc -ge 2 ]; then
+          printf '\n%s: CANNOT: %s\n' "$item" "$detail"
+        elif [ $rc -eq 1 ]; then
           printf '\n%s: %s\n' "$item" "$detail"
           if confirm "apply $item?"; then
             if fix_"$item"; then
@@ -89,8 +117,8 @@ run_items() {
       if   [ ${#broken[@]} -gt 0 ];  then echo "fail: ${broken[*]}"
       elif [ ${#pending[@]} -gt 0 ]; then echo "warn: pending ${pending[*]}"
       else echo "ok"; fi ;;
-    plan)  [ ${#pending[@]} -eq 0 ] && echo "nothing to change" ;;
-    apply) echo; echo "pending: ${pending[*]:-none}   broken: ${broken[*]:-none}" ;;
+    plan)  [ ${#pending[@]} -eq 0 ] && [ ${#broken[@]} -eq 0 ] && echo "nothing to change" ;;
+    apply) echo; echo "pending: ${pending[*]:-none}   cannot: ${broken[*]:-none}" ;;
   esac
   [ $worst -gt 2 ] && worst=2
   return $worst

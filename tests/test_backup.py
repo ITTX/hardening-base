@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -92,6 +93,57 @@ class CoverageTest(unittest.TestCase):
         with open(f"{self.d}/state/hb-backup/last-coverage") as f:
             return sorted(f.read().splitlines())
 
+    def test_check_says_how_full_the_repository_s_disk_is(self):
+        d = self.d
+        self.config([f"{d}/a"])
+        os.makedirs(f"{d}/state/hb-backup")
+        now = int(time.time())
+        for name, text in (("last-ok", f"{now}\n"), ("last-run", f"{now - 60} {now} 0\n"), ("last-check", f"{now}\n"),
+                           ("last-coverage", f"snapshot {d}/a\n")):
+            with open(f"{d}/state/hb-backup/{name}", "w") as f:
+                f.write(text)
+
+        def check(kb):                  # the repository on a disk of its own, 1 MB, kb of it used
+            mount = f"mount -t tmpfs -o size=1024k tmpfs {d}/repo && head -c {kb}k /dev/zero > {d}/repo/fill && "
+            r = self.tool("check", mounts=False, extra=mount)
+            return r.returncode, r.stdout.strip()
+        rc, line = check(512)
+        self.assertEqual(rc, 0, line)
+        self.assertRegex(line, r"^ok: last backup 0 h ago \(the repository's disk is 5[0-2]% full, \S+ free\)$")
+        rc, line = check(870)
+        self.assertEqual(rc, 1, line)
+        self.assertRegex(line, r"^warn: last backup 0 h ago; the repository's disk is 8[5-7]% full, \S+ free "
+                               r"\(backup.repo_warn_pct; hb backup maintain prunes by keep_\*\)$")
+        rc, line = check(1000)
+        self.assertEqual(rc, 2, line)
+        self.assertRegex(line, r"^fail: last backup 0 h ago; the repository's disk is 9[7-9]% full, \S+ free: "
+                               r"the next one may not fit \(backup.repo_fail_pct\)$")
+        with open(f"{d}/state/hb-backup/last-ok", "w") as f:              # Codex 10 Dec: stale AND full: the
+            f.write(f"{now - 30 * 3600}\n")                                # full disk isn't hidden behind it
+        rc, line = check(1000)
+        self.assertEqual(rc, 2, line)
+        self.assertRegex(line, r"^fail: last backup 30 h ago; the repository's disk is 9[7-9]% full, \S+ free: the next")
+        self.assertRegex(check(512)[1], r"^warn: last good backup 30 h ago; the repository's disk is 5[0-2]% full")
+        with open(f"{d}/state/hb-backup/last-ok", "w") as f:
+            f.write(f"{now}\n")
+        with open(f"{d}/hb.toml") as f:                                    # restic's "local:" spelling of a folder
+            text = f.read().replace(f'repo = "{d}/repo"', f'repo = "local:{d}/repo"')
+        with open(f"{d}/hb.toml", "w") as f:
+            f.write(text)
+        self.assertEqual(check(1000)[0], 2)
+        self.config([f"{d}/a"])
+        with open(f"{d}/hb.toml") as f:                                    # its own limits
+            text = f.read().replace("[backup]\n", "[backup]\nrepo_warn_pct = 99\nrepo_fail_pct = 100\n")
+        with open(f"{d}/hb.toml", "w") as f:
+            f.write(text)
+        self.assertEqual(check(1000)[0], 0)
+        self.config([f"{d}/a"])
+        with open(f"{d}/hb.toml") as f:                                    # a repository over the network: no disk
+            text = f.read().replace(f'repo = "{d}/repo"', 'repo = "s3:https://s3.amazonaws.com/bucket/hb"')
+        with open(f"{d}/hb.toml", "w") as f:
+            f.write(text)
+        self.assertEqual(check(1000), (0, "ok: last backup 0 h ago"))
+
     def test_run_records_what_it_covered_and_check_warns(self):
         d = self.d
         self.config([f"{d}/a", f"{d}/missing", f"{d}/excl"], exclude=[f"{d}/excl/inner2"])
@@ -109,6 +161,14 @@ class CoverageTest(unittest.TestCase):
         r = self.tool("check", mounts=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("1 of backup.paths don't exist (hb backup status)", r.stdout)
+        with open(f"{d}/hb.toml", "w") as f:                       # no repository: something else backs the disk up
+            f.write('[backup]\nelsewhere = "the provider\'s nightly backups"\n')
+        r = self.tool("check", mounts=False)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok: by the provider's nightly backups, not hb (backup.elsewhere)"))
+        with open(f"{d}/hb.toml", "w") as f:
+            f.write("[backup]\n")
+        self.assertEqual(self.tool("check", mounts=False).stdout.strip(), "ok: not configured")
+        self.config([f"{d}/a", f"{d}/missing", f"{d}/excl"], exclude=[f"{d}/excl/inner2"])
         r = self.tool("status", mounts=False)
         self.assertIn("MISSING:", r.stdout)
         self.assertIn(f"{d}/a/inner, {d}/a/subvol", r.stdout)

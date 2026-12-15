@@ -79,6 +79,11 @@ Then:
   when the tunnel does.
 - `hb check` flags 445 open in any zone besides the tunnel's, the unit filter
   missing, and any Samba account other than `share.user`.
+- A zone that accepts everything from source networks lets them reach 445 as
+  well. On a microk8s box `trusted` does that for the pods' and services'
+  networks: name them in `share.accept_sources_allowed` (for example
+  `["10.1.0.0/16", "10.152.183.0/24"]`), and the check leaves them to Samba's
+  own address lists, as long as the unit and conf items are in place.
 
 ## Rolling back
 

@@ -5,8 +5,8 @@
   hb upgrade plan             what apply would change (changes nothing)
   hb upgrade apply [--yes]    make the changes, asking before each item
   hb upgrade check            one-line verdict (exit 0 ok, 1 attention, 2 broken)
-  hb upgrade run              the nightly job (hb-upgrade.timer: 04:30, then every 30
-                              minutes until upgrade.window_end)
+  hb upgrade run              the nightly job (hb-upgrade.timer: upgrade.start, 04:30,
+                              then every 30 minutes until upgrade.window_end, 07:00)
   hb upgrade now              the same at once, outside the window; asks before a reboot
   hb upgrade hold [8h|off]    no reboots or snap refreshes for a while (busy.d/hold)
   hb upgrade forget UNIT      an upgrade.after step that failed and you took care of yourself
@@ -51,15 +51,49 @@ web shell, no calls, low load, no builds, no tmux pane running anything but a
 shell, no backup, no hold). Busy: the next run tries again, until
 upgrade.window_end, then the next night. A reboot waiting 7 days shows in
 hb check and the digest; with upgrade.force_after_days set it then happens even
-when busy. Fedora release upgrades stay manual.
+when busy. Each step that changes the box (the dnf transaction, each upgrade.extra
+one, the snap refresh, the reboot) starts only inside [upgrade.start,
+upgrade.window_end), asked just before it starts; one that has started finishes.
+Fedora release upgrades stay manual.
 
-Config ([upgrade] in hb.toml): enabled, window_end, snaps, refresh_snaps,
-snapshot_days, force_after_days, release, security_only, repos, after, extra, reboot.
+On Debian and Ubuntu, unattended-upgrades installs the updates, as the distribution sets it up
+(apt's daily timers; what it takes: its Allowed-Origins in
+/etc/apt/apt.conf.d/50unattended-upgrades), and hb does the rest. Three more items:
+  unattended  it installs (the package; APT::Periodic::Update-Package-Lists and
+              Unattended-Upgrade on; apt-daily.timer and apt-daily-upgrade.timer enabled) and
+              leaves the reboot to hb (Unattended-Upgrade::Automatic-Reboot off); hb changes
+              none of these, it says what to change
+  apt_timer   apt-daily-upgrade.timer runs 45 minutes before upgrade.start (03:45 with the
+              defaults), with no random delay: a drop-in, /etc/systemd/system/
+              apt-daily-upgrade.timer.d/50-hb.conf. At apt's own time (06:00 plus up to an hour)
+              it mostly ran after hb's last look, so a reboot it asked for waited a night. The
+              package lists keep apt-daily.timer's own times
+  bug_fixes   with upgrade.bug_fixes, unattended-upgrades takes the release's bug-fix updates
+              (<codename>-updates) too, not only its security ones: hb's
+              /etc/apt/apt.conf.d/52hb-bug-fixes, the line the distribution's own
+              50unattended-upgrades carries commented out (Ubuntu's Allowed-Origins, Debian's
+              Origins-Pattern). Without it, hb removes only its own file: what the box's own apt
+              settings allow stays theirs. Fixes otherwise wait for someone's apt upgrade
+Each run in the window looks at its last run (it succeeded when apt's daily job touched
+/var/lib/apt/periodic/upgrade-stamp that day; its log's errors say why not) and at what
+changed since hb last looked, for the check and the digest; then steps 4 and 5, the reboot
+when /run/reboot-required is there or /boot/vmlinuz points at another kernel. A reboot it
+asks for comes at hb's next run in the window: the same night, as apt_timer runs it first.
+No snapshot, and no upgrade.after: its packages restart their own services (and needrestart
+those still on an old library); upgrade.release, security_only, repos and extra are dnf's, and
+upgrade.bug_fixes is unattended-upgrades' (dnf takes every update unless security_only). A
+package left half-installed (dpkg --audit) stops the snap refresh and the reboot, as a failed
+dnf transaction does. On both, a reboot waits while a package tool runs
+(dnf, rpm, apt, dpkg, unattended-upgrade), busy or not.
+
+Config ([upgrade] in hb.toml): enabled, start, window_end, snaps, refresh_snaps,
+snapshot_days, force_after_days, release, security_only, bug_fixes, repos, after, extra, reboot.
 The busy checks read [busy]. With enabled false and snaps
 listed, only the hold is managed: no nightly run, and the snaps refresh when you
 refresh them (sudo snap refresh microk8s), at a moment you choose.
 """
 import datetime
+import json
 import os
 import re
 import sys
@@ -67,11 +101,27 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, dnfrelease, util  # noqa: E402
+from hbkit import config, distro, dnfrelease, util  # noqa: E402
 
 WAIT_WARN_DAYS = 7
 RUN_WARN = 3 * 3600                 # a dnf transaction this long (or never finished) shows in the check
 HOLD_MAX = 7 * 86400
+# Debian, Ubuntu: apt's daily job runs unattended-upgrade from apt-daily-upgrade.service, and
+# touches this stamp when it succeeds (only then); unattended-upgrade logs what went wrong here
+UU_TIMER, UU_SERVICE = "apt-daily-upgrade.timer", "apt-daily-upgrade.service"
+UU_STAMP = "/var/lib/apt/periodic/upgrade-stamp"
+UU_LOG = "/var/log/unattended-upgrades/unattended-upgrades.log"
+APT_TIMERS = ("apt-daily.timer", UU_TIMER)
+# apt's daily upgrade, moved before hb's first look of the night: a drop-in for its timer
+UU_DROPIN = "/etc/systemd/system/apt-daily-upgrade.timer.d/50-hb.conf"
+UU_LEAD = 45                         # minutes before upgrade.start
+# upgrade.bug_fixes: unattended-upgrades takes the release's bug-fix updates too, not only its
+# security ones. The line each distribution's own 50unattended-upgrades carries, commented out:
+# Ubuntu names the pocket by its suite, Debian by its codename
+UU_FIXES = "/etc/apt/apt.conf.d/52hb-bug-fixes"
+FIXES_LINE = {"ubuntu": ("Unattended-Upgrade::Allowed-Origins", "${distro_id}:${distro_codename}-updates"),
+              "debian": ("Unattended-Upgrade::Origins-Pattern", "origin=Debian,codename=${distro_codename}-updates,label=Debian")}
+FIXES_LINE_KEYS = tuple(sorted({k for k, _ in FIXES_LINE.values()}))
 
 
 def state_path():
@@ -121,7 +171,177 @@ def fix_snaps(cfg):
     return err.strip() if rc else None
 
 
-ITEMS = (("snaps", chk_snaps, fix_snaps),)
+def apt_config():
+    """apt's settings ({lower-cased key: value}, as apt-config dump shows them), or None."""
+    rc, out, _ = util.run("apt-config", "dump")
+    if rc:
+        return None
+    return {m.group(1).lower(): m.group(2) for m in re.finditer(r'^(\S+) "(.*)";$', out, re.M)}
+
+
+APT_TRUE = ("1", "yes", "true", "with", "on", "enable")
+
+
+def chk_unattended(cfg):
+    """Debian, Ubuntu: unattended-upgrades installs the updates and leaves the reboot to hb. Only
+    looked at: what to change is said, never changed (0 ok, 1 it reboots itself, 2 nothing installs)."""
+    if not cfg["upgrade"]["enabled"]:
+        return 0, "not managed (upgrade.enabled is false)"
+    rc, out, _ = util.run("dpkg-query", "-W", "-f", "${Status}", "unattended-upgrades")
+    if rc or not out.strip().endswith(" installed"):
+        return 2, "unattended-upgrades isn't installed, so nothing installs updates (sudo apt-get install unattended-upgrades)"
+    conf = apt_config()
+    if conf is None:
+        return 2, "can't read apt's settings (apt-config dump)"
+    if conf.get("apt::periodic::enable", "1") == "0":
+        return 2, 'APT::Periodic::Enable is "0" (in /etc/apt/apt.conf.d): apt\'s daily job does nothing, so nothing installs updates'
+    off = [k for k in ("APT::Periodic::Update-Package-Lists", "APT::Periodic::Unattended-Upgrade")
+           if conf.get(k.lower(), "0") in ("", "0")]           # an interval: "0" (or none) is never
+    if off:
+        return 2, (f"apt's daily job doesn't {'install updates' if off[-1].endswith('Upgrade') else 'fetch the package lists'}: "
+                   + ", ".join(f'{k} is "{conf.get(k.lower(), "0")}"' for k in off)
+                   + " (sudo dpkg-reconfigure -plow unattended-upgrades sets both to 1)")
+    rc, out, _ = util.run("systemctl", "is-enabled", *APT_TIMERS)
+    states = out.split() + ["unknown"] * len(APT_TIMERS)
+    off = [f"{t} is {s}" for t, s in zip(APT_TIMERS, states) if s != "enabled"]
+    if off:
+        return 2, f"apt's daily timers don't run: {', '.join(off)} (sudo systemctl enable --now {' '.join(APT_TIMERS)})"
+    if conf.get("unattended-upgrade::automatic-reboot", "false").lower() in APT_TRUE:
+        return 1, ('unattended-upgrades reboots the box itself, busy or not (Unattended-Upgrade::Automatic-Reboot): '
+                   'set it "false" in /etc/apt/apt.conf.d/50unattended-upgrades, so the reboot waits for an idle box')
+    return 0, "unattended-upgrades installs the updates (apt-daily-upgrade.timer); the reboot is hb's"
+
+
+def uu_time(cfg):
+    """When apt's daily upgrade runs under hb (HH:MM): UU_LEAD minutes before upgrade.start, so the
+    night's first look sees what it installed."""
+    h, m = (int(x) for x in cfg["upgrade"]["start"].split(":"))
+    t = (h * 60 + m - UU_LEAD) % 1440
+    return f"{t // 60:02d}:{t % 60:02d}"
+
+
+def uu_dropin(cfg):
+    return ("# Managed by hb upgrade from upgrade.start: unattended-upgrades installs before hb's first\n"
+            "# look of the night, so a reboot it asks for comes the same night. Remove this file (then\n"
+            "# systemctl daemon-reload) for apt's own time.\n"
+            f"[Timer]\nOnCalendar=\nOnCalendar=*-*-* {uu_time(cfg)}:00\nRandomizedDelaySec=0\n")
+
+
+def chk_apt_timer(cfg):
+    """Debian, Ubuntu: apt's daily upgrade runs UU_LEAD minutes before hb's first look (a drop-in for
+    its timer), not at apt's own 06:00 plus up to an hour, when hb's window has mostly gone by."""
+    if not cfg["upgrade"]["enabled"]:
+        left = f" ({UU_DROPIN} from before still sets its time)" if os.path.exists(UU_DROPIN) else ""
+        return 0, "not managed (upgrade.enabled is false)" + left
+    when, start = uu_time(cfg), cfg["upgrade"]["start"]
+    try:
+        with open(UU_DROPIN) as f:
+            have = f.read()
+    except FileNotFoundError:
+        have = None
+    except OSError as e:
+        return 2, f"can't read {UU_DROPIN}: {e.strerror}"
+    if have != uu_dropin(cfg):
+        return 1, (f"will run {UU_TIMER} at {when}, before hb's first look ({start}); "
+                   + ("now at apt's own time" if have is None else f"{UU_DROPIN} says otherwise")
+                   + ", so a reboot an update asks for waits a night")
+    rc, cal, _ = util.run("systemctl", "show", UU_TIMER, "-P", "TimersCalendar")
+    rc2, delay, _ = util.run("systemctl", "show", UU_TIMER, "-P", "RandomizedDelayUSec")
+    if rc or rc2 or cal.count("OnCalendar=") != 1 or f"OnCalendar=*-*-* {when}:00 " not in cal or delay.strip() != "0":
+        return 1, f"{UU_DROPIN} is written, but systemd hasn't read it yet (apply reloads it)"
+    return 0, f"{UU_TIMER} runs at {when}, before hb's first look ({start})"
+
+
+def fix_apt_timer(cfg):
+    try:
+        os.makedirs(os.path.dirname(UU_DROPIN), mode=0o755, exist_ok=True)
+        util.write_atomic(UU_DROPIN, uu_dropin(cfg), mode=0o644)
+    except OSError as e:
+        return f"can't write {UU_DROPIN}: {e.strerror}"
+    rc, _, err = util.run("systemctl", "daemon-reload", timeout=120)   # re-arms the timer; a restart
+    return f"systemctl daemon-reload: {err.strip()}" if rc else None    # could start a run it calls missed
+
+
+def fixes_line():
+    """(apt list, value) that lets unattended-upgrades take the bug-fix pocket, on this box."""
+    osr = distro.os_release()
+    words = {osr.get("ID", ""), *osr.get("ID_LIKE", "").split()}
+    return FIXES_LINE["ubuntu" if "ubuntu" in words else "debian"]
+
+
+def fixes_file():
+    key, value = fixes_line()
+    return ("// Managed by hb upgrade (upgrade.bug_fixes): unattended-upgrades takes the release's bug-fix\n"
+            "// updates too, not only its security ones; hb reboots for them when the box is idle. Set\n"
+            "// upgrade.bug_fixes false and apply to take it away.\n"
+            f'{key}:: "{value}";\n')
+
+
+def apt_lists(*keys):
+    """{key: [values]} of apt's list settings (as apt-config dump shows them, unsubstituted), or None."""
+    rc, out, _ = util.run("apt-config", "dump")
+    if rc:
+        return None
+    return {k: re.findall(rf'^{re.escape(k)}:: "(.*)";$', out, re.M | re.I) for k in keys}
+
+
+def chk_bug_fixes(cfg):
+    """Debian, Ubuntu: with upgrade.bug_fixes, hb's file adds the release's bug-fix pocket
+    (<codename>-updates) to what unattended-upgrades takes; without it, hb's file is gone (what
+    the box's own apt settings allow stays theirs)."""
+    want = cfg["upgrade"]["bug_fixes"]
+    if not cfg["upgrade"]["enabled"]:
+        left = f" ({UU_FIXES} from before still adds the bug fixes)" if os.path.exists(UU_FIXES) else ""
+        return 0, "not managed (upgrade.enabled is false)" + left
+    try:
+        with open(UU_FIXES) as f:
+            have = f.read()
+    except FileNotFoundError:
+        have = None
+    except OSError as e:
+        return 2, f"can't read {UU_FIXES}: {e.strerror}"
+    if not want and have is not None:
+        return 1, f"will remove {UU_FIXES}: unattended-upgrades takes no bug fixes from hb (upgrade.bug_fixes is false)"
+    key, value = fixes_line()
+    if want and have != fixes_file():
+        return 1, ("will let unattended-upgrades take the release's bug fixes too, not only its security updates "
+                   f"({UU_FIXES}" + (")" if have is None else ", which says otherwise now)"))
+    lists = apt_lists(*FIXES_LINE_KEYS)
+    if lists is None:
+        return 2, "can't read apt's settings (apt-config dump)"
+    if want:
+        if value not in lists[key]:
+            return 1, f"{UU_FIXES} is written, but apt doesn't read it as {key} (another file clears the list?)"
+        return 0, "unattended-upgrades takes the bug fixes too (<codename>-updates), not only the security updates"
+    # what the box's own rules take is theirs, and a broad one ("origin=Ubuntu") takes the bug fixes
+    # too: only what hb knows is said (Codex review 10 Dec)
+    if any("-updates" in v for k in FIXES_LINE_KEYS for v in lists[k]):
+        return 0, "hb adds nothing (upgrade.bug_fixes is false); this box's own apt settings name <codename>-updates"
+    return 0, ("hb adds nothing (upgrade.bug_fixes is false): unattended-upgrades takes what this box's apt "
+               "settings allow (the distribution's default: security updates only)")
+
+
+
+def fix_bug_fixes(cfg):
+    try:
+        if cfg["upgrade"]["bug_fixes"]:
+            util.write_atomic(UU_FIXES, fixes_file(), mode=0o644)
+        else:
+            os.remove(UU_FIXES)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return f"can't {'write' if cfg['upgrade']['bug_fixes'] else 'remove'} {UU_FIXES}: {e.strerror}"
+    return None
+
+
+def items(fam=None):
+    """(name, check, fix or None: only said, never changed) for this box's family."""
+    out = [("snaps", chk_snaps, fix_snaps)]
+    if (fam or distro.family()) == distro.DEBIAN:
+        out += [("unattended", chk_unattended, None), ("apt_timer", chk_apt_timer, fix_apt_timer),
+                ("bug_fixes", chk_bug_fixes, fix_bug_fixes)]
+    return out
 
 
 # --- settings ---------------------------------------------------------------------------------
@@ -133,10 +353,34 @@ RULE_KEYS = {"packages", "test", "unit", "action"}
 ACTIONS = ("restart", "reload-or-restart", "try-restart")
 
 
-def settings_problem(cfg):
-    """What in [upgrade] can't be used as written, or None."""
+DNF_ONLY = (("release", ""), ("security_only", False), ("repos", []), ("extra", []))
+
+
+def settings_problem(cfg, fam=None):
+    """What in [upgrade] can't be used as written (on this box's family), or None."""
+    problem = settings_shape(cfg)
+    if problem:
+        return problem
     u = cfg["upgrade"]
-    for key in ("enabled", "refresh_snaps", "security_only"):
+    if (fam or distro.family()) != distro.DEBIAN:
+        if u["bug_fixes"]:
+            return ("upgrade.bug_fixes is unattended-upgrades' (Debian, Ubuntu): dnf takes every update already, "
+                    "unless upgrade.security_only")
+        return None
+    for key, default in DNF_ONLY:
+        if u[key] != default:
+            return (f"upgrade.{key} is dnf's: on Debian and Ubuntu unattended-upgrades' own settings choose what "
+                    "installs (Unattended-Upgrade::Allowed-Origins, /etc/apt/apt.conf.d/50unattended-upgrades)")
+    if u["after"]:
+        return ("upgrade.after: on Debian and Ubuntu unattended-upgrades installs on its own, and the packages "
+                "restart their services themselves (needrestart those still on an old library): leave it empty")
+    return None
+
+
+def settings_shape(cfg):
+    """What in [upgrade] can't be used as written, on any box, or None."""
+    u = cfg["upgrade"]
+    for key in ("enabled", "refresh_snaps", "security_only", "bug_fixes"):
         if not isinstance(u[key], bool):
             return f"upgrade.{key}: true or false, not {u[key]!r}"
     for key in ("snaps", "repos", "after", "extra"):
@@ -145,11 +389,14 @@ def settings_problem(cfg):
     for key in ("snapshot_days", "force_after_days"):
         if isinstance(u[key], bool) or not isinstance(u[key], int) or u[key] < 0:
             return f"upgrade.{key}: a whole number, 0 or more, not {u[key]!r}"
-    for key in ("release", "reboot", "window_end"):
+    for key in ("release", "reboot", "start", "window_end"):
         if not isinstance(u[key], str):
             return f"upgrade.{key}: a string, not {u[key]!r}"
-    if not re.fullmatch(r"([01]?[0-9]|2[0-3]):[0-5][0-9]", u["window_end"]):
-        return f"upgrade.window_end {u['window_end']!r}: HH:MM"
+    for key in ("start", "window_end"):
+        if not re.fullmatch(r"([01]?[0-9]|2[0-3]):[0-5][0-9]", u[key]):
+            return f"upgrade.{key} {u[key]!r}: HH:MM"
+    if hhmm(u["start"]) >= hhmm(u["window_end"]):
+        return f"upgrade.start {u['start']} must come before upgrade.window_end {u['window_end']}, on the same day"
     bad = [s for s in u["snaps"] if not isinstance(s, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", s)]
     if bad:
         return f"upgrade.snaps: {bad[0]!r} is not a snap name"
@@ -291,8 +538,14 @@ def retry_pending(cfg, st):
 
 # --- the night's steps ----------------------------------------------------------------------
 
-def packages():
-    rc, out, _ = util.run("rpm", "-qa", "--qf", "%{NAME}.%{ARCH} %{VERSION}-%{RELEASE}\n", timeout=120)
+def packages(fam=None):
+    """{name.arch (rpm) or name:arch (dpkg): {versions}} of the installed packages."""
+    if (fam or distro.family()) == distro.DEBIAN:     # removed ones (their settings kept) aren't installed
+        rc, out, _ = util.run("dpkg-query", "-W", "-f", "${db:Status-Abbrev}${Package}:${Architecture} ${Version}\n",
+                              timeout=120)
+        out = "\n".join(line[3:] for line in out.splitlines() if len(line) > 3 and line[1] not in "nc")
+    else:
+        rc, out, _ = util.run("rpm", "-qa", "--qf", "%{NAME}.%{ARCH} %{VERSION}-%{RELEASE}\n", timeout=120)
     pk = {}
     for line in out.splitlines():
         name, _, ver = line.partition(" ")
@@ -330,7 +583,10 @@ def snapshot(cfg):
             log(f"removed old snapshot {name}" if rc == 0 else f"couldn't remove {name}: {err.strip()}")
 
 
-def dnf_upgrade(cfg, st):
+def dnf_upgrade(cfg, st, late=lambda: ""):
+    """The night's dnf transaction, then upgrade.extra's. late() says why the window no longer
+    allows one ("" while it does): asked just before each, after the slow lookups. False when the
+    window ended before the first: nothing ran, and the next night tries again."""
     release, why = resolve_release(cfg)
     if release is None:
         st["dnf"] = {"at": int(time.time()), "rc": 2, "changed": [], "error": why}
@@ -340,6 +596,10 @@ def dnf_upgrade(cfg, st):
     cmd = nightly_command(cfg, release)
     was_active = {rule["unit"]: unit_active(rule["unit"]) for rule in cfg["upgrade"]["after"]}
     before = packages()
+    why = late()
+    if why:
+        log(f"dnf upgrade waits for the next night: {why}")
+        return False
     # Until it ends: a run that finds this left over knows the transaction stopped halfway, and what
     # was installed and running before it, so the after steps of what it changed still happen.
     st["dnf_started"] = {"at": int(time.time()), "before": {k: sorted(v) for k, v in before.items()},
@@ -350,6 +610,10 @@ def dnf_upgrade(cfg, st):
     if rc == 0:                                         # then upgrade.extra: every update of its packages
         names = [n for rule in cfg["upgrade"]["extra"] for n in rule["packages"]]
         for repo, extra in dnfrelease.extra_commands(cfg, release, dnfrelease.installed(names)):
+            why = late()
+            if why:
+                log(f"upgrade.extra from {repo} waits for the next night: {why}")
+                break
             rc, out, err = util.run(*extra, timeout=None)
             if rc:
                 failed_in = f"from {repo}: "
@@ -368,6 +632,123 @@ def dnf_upgrade(cfg, st):
         util.notify("warn", "upgrade.dnf", f"dnf upgrade failed: {error}")   # the failing check sends the SMS
     for unit, p in pending.items():
         util.notify("warn", f"upgrade.after.{unit}", f"after the upgrade, {unit}: {p['why']}")
+
+
+# --- Debian, Ubuntu: what unattended-upgrades did -----------------------------------------------
+
+def packages_path():
+    return os.path.join(util.state_dir("upgrade"), "packages.json")
+
+
+UNIT_PATH_KEEPS = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+
+def unit_path(unit):
+    """The unit's object on systemd's D-Bus: every byte but a letter or digit (a leading digit too) as _xx."""
+    return "/org/freedesktop/systemd1/unit/" + "".join(
+        chr(b) if b in UNIT_PATH_KEEPS and not (i == 0 and chr(b).isdigit()) else f"_{b:02x}"
+        for i, b in enumerate(unit.encode()))
+
+
+def timer_time(unit, prop):
+    """A timer's wall-clock time (LastTriggerUSec, NextElapseUSecRealtime) in epoch seconds, 0 for never
+    or none, None when it can't be read. From systemd's D-Bus property, in microseconds on every
+    version (systemctl show ignores --timestamp=unix for a timer's times before systemd 258, and
+    writes a date in the box's time zone)."""
+    rc, out, _ = util.run("busctl", "--json=short", "get-property", "org.freedesktop.systemd1", unit_path(unit),
+                          "org.freedesktop.systemd1.Timer", prop)
+    try:
+        reply = json.loads(out) if rc == 0 else None
+    except ValueError:
+        return None
+    usec = reply.get("data") if isinstance(reply, dict) and reply.get("type") == "t" else None
+    if type(usec) is not int:
+        return None
+    return 0 if usec >= 2**64 - 1 else usec // 1_000_000             # 2^64-1: systemd's infinity, none
+
+
+def unattended_run():
+    """(when apt's daily upgrade last started, when unattended-upgrade last succeeded in it, whether
+    it runs now); 0 for never, the start None when systemd's answer can't be read. The timer keeps
+    its last start across reboots."""
+    ran = timer_time(UU_TIMER, "LastTriggerUSec")
+    try:
+        ok = int(os.stat(UU_STAMP).st_mtime)
+    except OSError:
+        ok = 0
+    rc, out, _ = util.run("systemctl", "show", UU_SERVICE, "-P", "ActiveState")
+    return ran, ok, out.strip() in ("activating", "active", "deactivating")
+
+
+UU_ENTRY = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ (ERROR|WARNING) (.*)$", re.M)
+
+
+def unattended_errors(since):
+    """What unattended-upgrade logged as errors (else warnings) in the two hours from since, joined,
+    or "". Only the level is read: its messages may be in the box's language."""
+    try:
+        with open(UU_LOG, errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    found = {"ERROR": [], "WARNING": []}
+    for m in UU_ENTRY.finditer(text):
+        try:
+            at = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, OverflowError):
+            continue
+        if since <= at < since + 7200 and m.group(3).strip() not in found[m.group(2)]:
+            found[m.group(2)].append(m.group(3).strip())
+    return "; ".join(found["ERROR"] or found["WARNING"])
+
+
+def look_unattended(st):
+    """Debian, Ubuntu, on every run: what unattended-upgrades' last run did, and what changed since hb
+    last looked (added up over the night: it installs on its own timer, maybe between two runs). A
+    failed run is told once."""
+    prev = st.get("apt") or {}
+    changed = set(prev.get("changed") or [])
+    pk = packages(distro.DEBIAN)
+    base = util.read_json(packages_path(), None)
+    if pk:                                             # a failed dpkg-query moves nothing
+        if isinstance(base, dict):
+            changed |= set(changes({k: set(v) for k, v in base.items() if isinstance(v, list)}, pk))
+        else:
+            log(f"first look: {len(pk)} packages noted, to tell what changes from now on")
+        util.write_json(packages_path(), {k: sorted(v) for k, v in pk.items()})
+    ran, ok, running = unattended_run()
+    unread, ran = ran is None, ran or 0
+    # it succeeded when apt's job touched the stamp that day (a second start the same day skips it)
+    failed = bool(ran) and not running and datetime.date.fromtimestamp(ok) < datetime.date.fromtimestamp(ran)
+    error = ""
+    if failed:
+        error = unattended_errors(ran)[:240] or (f"nothing in its log ({UU_LOG}): apt's daily job may have "
+                                                  "stopped before running it (sudo apt-get check)")
+    st["apt"] = {"at": int(time.time()), "rc": 1 if failed else 0, "changed": sorted(changed), "error": error,
+                 "ran": ran, "ok": ok, **({"running": True} if running else {}), **({"unread": True} if unread else {})}
+    when = (f"{datetime.datetime.fromtimestamp(ran):%d %b %H:%M}" if ran
+            else f"unknown ({UU_TIMER}'s LastTriggerUSec can't be read with busctl)" if unread else "never")
+    log(f"unattended-upgrades: last run {when}" + (", running now" if running else ": FAILED" if failed else "")
+        + f"; {len(changed)} packages changed since the night before" + (f": {error}" if error else ""))
+    # the start whose failure was told this night (kept past a night it couldn't be read; older state: rc, ran)
+    told = prev.get("told", prev.get("ran") if prev.get("rc") else 0)
+    if failed and told != ran:
+        util.notify("warn", "upgrade.apt", f"unattended-upgrades failed ({when}): {error}")
+        told = ran
+    if told:
+        st["apt"]["told"] = told
+
+
+def dpkg_audit():
+    """Packages dpkg left half-installed or half-configured, as a line, or "" (dpkg --audit)."""
+    rc, out, _ = util.run("dpkg", "--audit", timeout=120)
+    names = [line.split()[0] for line in out.splitlines() if line[:1] == " " and line.strip()]
+    if names:
+        return (f"dpkg left {', '.join(names[:5])}{', ...' if len(names) > 5 else ''} half-installed or "
+                "half-configured (dpkg --audit; sudo dpkg --configure -a)")
+    if out.strip() or rc:
+        return f"dpkg --audit: {(out.strip().splitlines() or [f'exit {rc}'])[0][:160]}"
+    return ""
 
 
 def snap_refresh(cfg, st):
@@ -392,8 +773,17 @@ def boot_kernel():
     return "", f"grubby --default-kernel: {why}"
 
 
-def reboot_reason():
+def reboot_reason(fam=None):
     """(why a reboot is needed, or None; why that can't be told, or None)."""
+    if (fam or distro.family()) == distro.DEBIAN:     # as hb health tells it
+        running, boot = os.uname().release, distro.boot_kernel()
+        if boot and boot != running:
+            return f"kernel {boot} is set to boot, {running} runs", None
+        needed, pkgs = distro.reboot_required()
+        if needed:
+            return ("the packages ask for one (/run/reboot-required"
+                    + (f": {', '.join(pkgs[:5])}{', ...' if len(pkgs) > 5 else ''}" if pkgs else "") + ")"), None
+        return None, None if boot else "no /boot/vmlinuz or /vmlinuz link, so the kernel that boots next is unknown"
     rc, out, err = util.run("dnf", "needs-restarting", "-r", timeout=300)
     if rc == 1:
         lines = [l.strip() for l in out.splitlines() if l.strip() and not l.startswith(("Updating", "Repositories"))]
@@ -411,22 +801,36 @@ def reboot_reason():
     return None, "; ".join(unknown) or None
 
 
-def reboot(st, why):
-    st["reboot"] = {**st.get("reboot", {}), "rebooted_at": int(time.time()), "from_kernel": os.uname().release,
-                    "why": why}
-    save_state(st)
+def reboot(st, why, late=lambda: ""):
     util.notify("info", "upgrade.reboot", f"rebooting: {why}")
+    wait = late()                                      # asked after the notice: it can wait for an SMS
+    if wait:                                           # another notice is sending (hb notify's lock)
+        st["reboot"] = {**st.get("reboot", {}), "busy": wait}
+        save_state(st)
+        log(f"reboot waits ({why}): {wait}")
+        util.notify("info", "upgrade.reboot", f"no reboot after all: {wait}")
+        return 0
+    st["reboot"] = {**{k: v for k, v in st.get("reboot", {}).items() if k != "failed"},
+                    "rebooted_at": int(time.time()), "from_kernel": os.uname().release,
+                    "from_boot": util.boot_id(), "night": st.get("night"), "why": why}   # night, boot: hb digest
+    save_state(st)
     log(f"rebooting: {why}")
     rc, _, err = util.run("systemctl", "reboot")
     if rc:
+        st["reboot"]["failed"] = True                  # hb digest: no reboot by hb, whoever reboots later
+        save_state(st)
         util.notify("fail", "upgrade.reboot", f"systemctl reboot failed: {err.strip()[:120]}")
     return rc
 
 
+def hhmm(text):
+    h, m = (int(x) for x in text.split(":"))
+    return datetime.time(h, m)
+
+
 def in_window(cfg, now=None):
     now = now or datetime.datetime.now()
-    h, m = (int(x) for x in cfg["upgrade"]["window_end"].split(":"))
-    return now.time() < datetime.time(h, m)
+    return hhmm(cfg["upgrade"]["start"]) <= now.time() < hhmm(cfg["upgrade"]["window_end"])
 
 
 def do_run(cfg, manual=False, now=None):
@@ -437,36 +841,55 @@ def do_run(cfg, manual=False, now=None):
         log(f"not run: {problem}")
         return 2
     if not manual and not in_window(cfg, now):
-        log(f"outside the window (before {cfg['upgrade']['window_end']}): nothing to do")
+        log(f"outside the window ({cfg['upgrade']['start']}-{cfg['upgrade']['window_end']}): nothing to do")
         return 0
+    fam = distro.family()
     st, night = load_state(), datetime.date.today().isoformat()
     if st.get("night") != night:                       # a new night; what is still open comes along
-        st = {"night": night, **{k: st[k] for k in ("reboot", "after_pending", "dnf_started", "unfinished") if k in st}}
-    if st.get("dnf_started"):                          # the last transaction never ended
-        recover(cfg, st)
+        st = {"night": night, **{k: st[k] for k in ("reboot", "after_pending", "dnf_started", "unfinished", "dpkg_audit")
+                                 if k in st}}
+    # each step that changes the box asks the window just before it starts
+    late = (lambda: "") if manual else \
+        (lambda: "" if in_window(cfg, now) else f"the window ended at {cfg['upgrade']['window_end']}")
+    if fam == distro.DEBIAN:                           # unattended-upgrades installs; hb looks
+        look_unattended(st)
+        if not (distro.package_tool_running(util.run) or st["apt"].get("running")):   # mid-way, by design
+            why = dpkg_audit()
+            if why:
+                st["dpkg_audit"] = why
+                log(why)
+            else:
+                st.pop("dpkg_audit", None)
         save_state(st)
-    elif st.get("unfinished"):
-        check_unfinished(st)
-        save_state(st)
-    if st.get("after_pending"):
-        retry_pending(cfg, st)
-        save_state(st)
-    if "dnf" not in st:
-        snapshot(cfg)
-        dnf_upgrade(cfg, st)
-        save_state(st)
+    else:
+        if st.get("dnf_started"):                      # the last transaction never ended
+            recover(cfg, st)
+            save_state(st)
+        elif st.get("unfinished"):
+            check_unfinished(st)
+            save_state(st)
+        if st.get("after_pending"):
+            retry_pending(cfg, st)
+            save_state(st)
+        if "dnf" not in st:
+            snapshot(cfg)
+            if dnf_upgrade(cfg, st, late) is False:
+                save_state(st)
+                return 0
+            save_state(st)
     failed = night_failed(st)
     if failed:
         log(f"no snap refresh or reboot tonight: {failed}")
     busy = util.busy()
     if cfg["upgrade"]["snaps"] and cfg["upgrade"]["refresh_snaps"] and "snaps" not in st and not failed:
-        if busy and not (manual and util.ask(f"busy ({busy[0]}); refresh snaps anyway?")):
-            st["snaps_busy"] = busy[0]
-            log(f"snap refresh waits: {busy[0]}")
+        wait = late() or (busy[0] if busy and not (manual and util.ask(f"busy ({busy[0]}); refresh snaps anyway?")) else "")
+        if wait:
+            st["snaps_busy"] = wait
+            log(f"snap refresh waits: {wait}")
         else:
             snap_refresh(cfg, st)
         save_state(st)
-    why, unknown = reboot_reason()
+    why, unknown = reboot_reason(fam)
     r = st.setdefault("reboot", {})
     if unknown:
         r["unknown"] = unknown
@@ -498,7 +921,16 @@ def do_run(cfg, manual=False, now=None):
         log(f"a reboot is needed ({why}); upgrade.reboot = never: it waits for you")
         return 0
     waited = (time.time() - r["needed_since"]) / 86400
+    wait = late()
+    if wait:
+        r["busy"] = wait
+        save_state(st)
+        log(f"reboot waits ({why}): {wait}")
+        return 0
     busy = util.busy()
+    tool = distro.package_tool_running(util.run)       # mid-transaction: never forced (unattended-upgrades
+    if tool:                                           # runs on its own timer, maybe in the window)
+        busy.insert(0, f"{tool} is running")
     force = cfg["upgrade"]["force_after_days"]
     if manual:
         if failed:
@@ -508,24 +940,26 @@ def do_run(cfg, manual=False, now=None):
             return reboot(st, why) or (2 if failed else 0)
         save_state(st)
         return 2 if failed else 1
-    if busy and not (force and waited >= force):
+    if busy and (tool or not (force and waited >= force)):
         r["busy"] = busy[0]
         save_state(st)
         log(f"reboot waits ({why}): {busy[0]}")
         return 0
     if busy:
         util.notify("warn", "upgrade.reboot", f"rebooting although busy ({busy[0]}): waited {waited:.0f} days")
-    return reboot(st, why)
+    return reboot(st, why, late)                       # which asks the window once more, last thing
 
 
 def night_failed(st):
     """Why tonight mustn't go on to a snap refresh or a reboot, or "" (the transaction failed, or an
-    after rule is still pending)."""
+    after rule is still pending; Debian, Ubuntu: dpkg left a package half-installed)."""
     d = st.get("dnf", {})
     parts = [f"dnf upgrade failed: {d.get('error', '')}"] if d.get("rc") else []
     if st.get("unfinished"):
         parts.append(f"a dnf upgrade stopped halfway: {st['unfinished'].get('why', '')}")
     parts += [f"{u}: {p['why']}" for u, p in (st.get("after_pending") or {}).items()]
+    if st.get("dpkg_audit"):
+        parts.append(st["dpkg_audit"])
     return "; ".join(parts)
 
 
@@ -555,14 +989,21 @@ def do_forget(unit):
 # --- verdicts ---------------------------------------------------------------------------------
 
 def summary(st):
-    d = st.get("dnf")
-    if not d:
+    a, d = st.get("apt"), st.get("dnf")
+    if a:                                              # Debian, Ubuntu: unattended-upgrades' last run
+        n = len(a.get("changed", []))
+        text = (f"unattended-upgrades {datetime.datetime.fromtimestamp(a['ran']):%d %b %H:%M}" if a.get("ran")
+                else "unattended-upgrades not run yet") + \
+            (" (running)" if a.get("running") else " (failed)" if a.get("rc") else "") + \
+            f": {n} package{'s' if n != 1 else ''} changed"
+    elif not d:
         return "no upgrade yet"
-    when = datetime.datetime.fromtimestamp(d["at"])
-    text = f"{when:%d %b %H:%M} dnf" + (f" {d['release']}" if d.get("release") else "") + \
-        f": {len(d.get('changed', []))} packages" + (" (failed)" if d.get("rc") else "")
-    if d.get("after"):
-        text += f" ({', '.join(d['after'])})"
+    else:
+        when = datetime.datetime.fromtimestamp(d["at"])
+        text = f"{when:%d %b %H:%M} dnf" + (f" {d['release']}" if d.get("release") else "") + \
+            f": {len(d.get('changed', []))} packages" + (" (failed)" if d.get("rc") else "")
+        if d.get("after"):
+            text += f" ({', '.join(d['after'])})"
     s = st.get("snaps")
     if s:
         text += f"; snaps: {s.get('out') or 'refreshed'}"
@@ -571,8 +1012,75 @@ def summary(st):
     return text
 
 
+# the link systemctl enable makes, once: its own time is when hb install enabled the timer
+TIMER_LINK = "/etc/systemd/system/timers.target.wants/hb-upgrade.timer"
+
+
+def timer_enabled_at():
+    try:
+        return os.lstat(TIMER_LINK).st_mtime
+    except OSError:
+        return None
+
+
+def first_night(cfg, debian=False):
+    """No night yet: a new box waits for its first without a warning, up to 2 days after hb install
+    enabled the timer."""
+    since = timer_enabled_at()
+    none = "hb hasn't looked at unattended-upgrades yet" if debian else "no upgrade yet"
+    if since is None:
+        return 1, f"warn: {none}, and hb-upgrade.timer isn't enabled (sudo hb install apply)"
+    if time.time() - since <= 2 * 86400:
+        return 0, (f"ok: {none}; the first {'look ' if debian else ''}is due at {cfg['upgrade']['start']} "
+                   f"(hb-upgrade.timer enabled {datetime.datetime.fromtimestamp(since):%d %b %H:%M})")
+    return 1, (f"warn: {none}, though hb-upgrade.timer was enabled "
+               f"{datetime.datetime.fromtimestamp(since):%d %b}: is it running?")
+
+
+def verdict_apt(cfg, st):
+    """Debian, Ubuntu: (rc, line) when unattended-upgrades or dpkg needs telling about, else None:
+    the worst of its settings and of what it did (a timer out of place mustn't hide a half-installed
+    package: Codex review 10 Dec); as bad, the settings first (they say what apply changes)."""
+    found = []
+    for name, chk in (("unattended", chk_unattended), ("apt_timer", chk_apt_timer), ("bug_fixes", chk_bug_fixes)):
+        rc, line = chk(cfg)
+        if rc:
+            found.append((rc, f"{['ok', 'warn', 'fail'][rc]}: {line}"
+                              + (" (sudo hb upgrade apply)" if name != "unattended" and rc == 1 else "")))
+    ran = verdict_apt_run(cfg, st)
+    if ran:
+        found.append(ran)
+    return max(found, key=lambda f: f[0]) if found else None      # max keeps the first of the worst
+
+
+def verdict_apt_run(cfg, st):
+    """What unattended-upgrades and dpkg did: (rc, line), or None when all went well."""
+    if st.get("dpkg_audit"):
+        return 2, f"fail: {st['dpkg_audit']}"
+    a = st.get("apt")
+    if not a:
+        return first_night(cfg, debian=True)
+    if time.time() - a["at"] > 2 * 86400:
+        return 1, (f"warn: hb hasn't looked at unattended-upgrades since {datetime.datetime.fromtimestamp(a['at']):%d %b}: "
+                   "is hb-upgrade.timer running?")
+    if a.get("rc"):
+        return 2, (f"fail: unattended-upgrades failed {datetime.datetime.fromtimestamp(a['ran']):%d %b %H:%M}: "
+                   f"{a.get('error', '')}")
+    if a.get("unread"):
+        return 1, (f"warn: can't tell when apt's daily upgrade last ran ({UU_TIMER}'s LastTriggerUSec can't be read "
+                   "with busctl), so a failed night would go untold")
+    if a.get("ran") and time.time() - a["ran"] > 2 * 86400:
+        return 1, (f"warn: apt's daily upgrade last ran {datetime.datetime.fromtimestamp(a['ran']):%d %b %H:%M}: "
+                   f"is {UU_TIMER} running?")
+    since = timer_enabled_at()
+    if not a.get("ran") and since and time.time() - since > 2 * 86400:
+        return 1, f"warn: apt's daily upgrade hasn't run yet: is {UU_TIMER} running?"
+    return None
+
+
 def verdict(cfg):
-    problem = settings_problem(cfg)
+    fam = distro.family()
+    problem = settings_problem(cfg, fam)
     if problem:
         return 2, f"fail: {problem}"
     if not cfg["upgrade"]["enabled"] and not cfg["upgrade"]["snaps"]:
@@ -581,25 +1089,9 @@ def verdict(cfg):
     if rc or not cfg["upgrade"]["enabled"]:       # only the hold is managed: nothing else to say
         return rc, f"{['ok', 'warn', 'fail'][rc]}: snaps: {line}"
     st = load_state()
-    pending = st.get("after_pending") or {}
-    if pending:
-        return 2, "fail: after the upgrade, " + "; ".join(
-            f"{u}: {p['why']} (since {datetime.datetime.fromtimestamp(p['since']):%d %b %H:%M})" for u, p in pending.items()) + \
-            "; sudo hb upgrade now tries again"
-    unfinished = st.get("unfinished")
-    if unfinished:
-        when = datetime.datetime.fromtimestamp(unfinished.get("started") or 0)
-        return 2, f"fail: the dnf upgrade started {when:%d %b %H:%M} stopped halfway; {unfinished.get('why', '')}"
-    started = st.get("dnf_started")
-    started = started.get("at") if isinstance(started, dict) else started
-    if started and time.time() - started > RUN_WARN:
-        return 1, (f"warn: the dnf upgrade started {datetime.datetime.fromtimestamp(started):%d %b %H:%M} hasn't finished: "
-                   "still running, or stopped halfway (dnf history)")
-    d = st.get("dnf")
-    if d and d.get("rc"):
-        return 2, f"fail: dnf upgrade failed {datetime.datetime.fromtimestamp(d['at']):%d %b}: {d.get('error', '')}"
-    if not d or time.time() - d["at"] > 2 * 86400:
-        return 1, "warn: no upgrade in 2 days: is hb-upgrade.timer running?"
+    head = verdict_apt(cfg, st) if fam == distro.DEBIAN else verdict_dnf(cfg, st)
+    if head:
+        return head
     r = st.get("reboot", {})
     if r.get("unknown") and not r.get("needed_since"):
         return 1, f"warn: {summary(st)}; can't tell whether a reboot is needed: {r['unknown']}"
@@ -619,21 +1111,60 @@ def verdict(cfg):
     return 0, f"ok: {summary(st)}"
 
 
+def verdict_dnf(cfg, st):
+    """Red Hat: (rc, line) when the dnf upgrade or an after step needs telling about, else None."""
+    pending = st.get("after_pending") or {}
+    if pending:
+        return 2, "fail: after the upgrade, " + "; ".join(
+            f"{u}: {p['why']} (since {datetime.datetime.fromtimestamp(p['since']):%d %b %H:%M})" for u, p in pending.items()) + \
+            "; sudo hb upgrade now tries again"
+    unfinished = st.get("unfinished")
+    if unfinished:
+        when = datetime.datetime.fromtimestamp(unfinished.get("started") or 0)
+        return 2, f"fail: the dnf upgrade started {when:%d %b %H:%M} stopped halfway; {unfinished.get('why', '')}"
+    started = st.get("dnf_started")
+    started = started.get("at") if isinstance(started, dict) else started
+    if started and time.time() - started > RUN_WARN:
+        return 1, (f"warn: the dnf upgrade started {datetime.datetime.fromtimestamp(started):%d %b %H:%M} hasn't finished: "
+                   "still running, or stopped halfway (dnf history)")
+    d = st.get("dnf")
+    if d and d.get("rc"):
+        return 2, f"fail: dnf upgrade failed {datetime.datetime.fromtimestamp(d['at']):%d %b}: {d.get('error', '')}"
+    if not d:
+        return first_night(cfg)
+    if time.time() - d["at"] > 2 * 86400:
+        return 1, (f"warn: no upgrade since {datetime.datetime.fromtimestamp(d['at']):%d %b}: "
+                   "is hb-upgrade.timer running?")
+    return None
+
+
+def timer_next(unit):
+    """When the timer next starts its service, or None."""
+    at = timer_time(unit, "NextElapseUSecRealtime")
+    return datetime.datetime.fromtimestamp(at) if at else None
+
+
 def do_status(cfg):
-    worst = 0
-    for name, chk, _ in ITEMS:
+    worst, fam = 0, distro.family()
+    for name, chk, _ in items(fam):
         rc, line = chk(cfg)
         worst = max(worst, rc)
-        print(f"{['ok', 'todo', 'FAIL'][rc]:<5} {name:<8} {line}")
+        print(f"{['ok', 'todo', 'FAIL'][rc]:<5} {name:<10} {line}")
     rc, line = verdict(cfg)
     print(line)
     if not cfg["upgrade"]["enabled"]:
         return max(worst, rc)
-    shown = "<the newest release, resolved first>" if cfg["upgrade"]["release"] == "latest" else None
-    print("nightly: " + " ".join(nightly_command(cfg, shown)) + (f"; after: {len(cfg['upgrade']['after'])} rule{'s' if len(cfg['upgrade']['after']) != 1 else ''}"
-                                                           if cfg["upgrade"]["after"] else ""))
-    for rule in cfg["upgrade"]["extra"]:
-        print(f"then, every update from {rule['repo']}: {' '.join(rule['packages'])} (those installed)")
+    if fam == distro.DEBIAN:
+        nxt = timer_next(UU_TIMER)
+        print(f"installs: unattended-upgrades, from {UU_TIMER}" + (f" (next {nxt:%d %b %H:%M})" if nxt else "")
+              + f"; hb looks each night from {cfg['upgrade']['start']} and reboots when needed and idle, "
+              f"until {cfg['upgrade']['window_end']}")
+    else:
+        shown = "<the newest release, resolved first>" if cfg["upgrade"]["release"] == "latest" else None
+        print("nightly: " + " ".join(nightly_command(cfg, shown)) + (f"; after: {len(cfg['upgrade']['after'])} rule{'s' if len(cfg['upgrade']['after']) != 1 else ''}"
+                                                               if cfg["upgrade"]["after"] else ""))
+        for rule in cfg["upgrade"]["extra"]:
+            print(f"then, every update from {rule['repo']}: {' '.join(rule['packages'])} (those installed)")
     st = load_state()
     r = st.get("reboot", {})
     if r.get("rebooted_at"):
@@ -649,13 +1180,13 @@ def do_status(cfg):
 
 def do_plan(cfg, apply=False, yes=False):
     worst, todo = 0, 0
-    for name, chk, fix in ITEMS:
+    for name, chk, fix in items():
         rc, line = chk(cfg)
         if rc == 0:
             continue
         todo += 1
-        print(f"{name}: {line}")
-        if rc == 2 or not apply:
+        print(f"{name}: {line}" + (" (yours to change: hb doesn't)" if fix is None else ""))
+        if rc == 2 or not apply or fix is None:
             worst = max(worst, rc)
             continue
         if not yes and not util.ask(f"  apply {name}?"):

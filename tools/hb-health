@@ -9,13 +9,49 @@ A pod or a node that isn't Ready fails the k8s check only after health.pod_grace
 deploy, a move or a worker machine's reboot leaves them starting for a while); a pod a Job runs is
 judged by its Job; a cordoned node is Ready.
 
+The release's end of support warns health.release_warn_days before it (90) and fails after it:
+from os-release's SUPPORT_END (Fedora, Amazon Linux), else distro-info-data (Ubuntu: standard
+support for servers, Ubuntu Pro's date beside it; Debian: its free LTS). Installed packages that
+no enabled repository has any more (an upgrade's leftovers, a removed repository's) warn too:
+nothing updates them. health.obsolete_allowed (globs) names those kept on purpose.
+
+SELinux (Fedora, Amazon Linux) or AppArmor (Ubuntu, Debian) weaker than health.mac warns
+("enforcing", the default; "permissive" or "off" accept what a box runs on purpose). Only said:
+changing the mode takes a relabel and a reboot.
+
+The box running out of memory in the last 24 hours warns, with how many processes the kernel
+killed and the biggest: which it picks isn't up to you (a database, the pod network), and what
+it leaves can look healthy while it isn't. A kill within a container's own memory limit is
+counted, not warned about (the k8s check judges pods).
+
+A systemd unit that failed and stayed failed (a timer's job that ended badly, a service that gave
+up restarting) warns until it runs well again or is reset (systemctl reset-failed NAME): nobody
+might look otherwise. hb's own units (hb-*) are left to their own checks; health.units_ignore
+(globs) names others known to fail.
+
+A web server that lists folders warns: Apache's Options turning Indexes on (Indexes, +Indexes,
+All) while mod_autoindex is loaded, and nginx's autoindex on. A folder without an index page then
+shows every file in it, the ones nobody linked to as well (a backup, a vendor folder, an old
+export). The distributions ship it on for /var/www (Debian, Ubuntu) and /var/www/html (Fedora,
+Amazon Linux). Only a server systemd runs (apache2 or httpd, nginx) is looked at. Read: Apache's enabled config (/etc/apache2: apache2.conf, mods-, conf- and
+sites-enabled; /etc/httpd: conf/httpd.conf, conf.modules.d, conf.d) and nginx's (nginx.conf,
+conf.d, sites-enabled, default.d), not .htaccess files; each line that turns it on, wherever
+later config turns it off again. Only said, never changed: health.listings_allowed (globs, matched
+against the folder or location, or the file) names what is meant to list; by default Apache's own
+icons and users' public_html folders.
+
 Config ([health] in hb.toml): containers, urls, mounts, registry,
 asterisk_container, disk_warn_pct, disk_fail_pct, reboot_fail_days,
-cert_warn_days, nvme_wear_warn_pct, pod_grace_minutes.
+cert_warn_days, nvme_wear_warn_pct, pod_grace_minutes, units_ignore, listings_allowed,
+release_warn_days, obsolete_allowed, mac.
 """
+import csv
 import datetime
+import fnmatch
+import glob
 import json
 import os
+import pwd
 import re
 import shutil
 import socket
@@ -28,7 +64,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, util  # noqa: E402
+from hbkit import config, distro, util, web  # noqa: E402
 
 OK, WARN, FAIL, SKIP = 0, 1, 2, -1
 WORDS = {OK: "ok", WARN: "warn", FAIL: "FAIL", SKIP: "skip"}
@@ -43,6 +79,8 @@ def run(*cmd, timeout=30):
 
 
 def check_reboot(cfg):
+    if distro.family() == distro.DEBIAN:
+        return check_reboot_debian(cfg)
     running = os.uname().release
     # the kernel the next boot starts, not the newest installed: they differ when another kernel
     # line is installed beside the default (AL2023: kernel and kernel6.12)
@@ -65,6 +103,27 @@ def check_reboot(cfg):
         unknown.append("grubby --default-kernel: " + (exit_text(gr) if gr else "no kernel in its answer (needs root)"))
     if unknown:
         return WARN, f"kernel {running}; can't tell whether a reboot is needed: " + "; ".join(unknown)
+    return OK, f"kernel {running}"
+
+
+def check_reboot_debian(cfg):
+    """Debian and Ubuntu: the kernel the next boot starts is what /boot/vmlinuz points at, and the
+    packages leave /run/reboot-required when an update (libraries, a kernel) wants a reboot."""
+    running = os.uname().release
+    boot = distro.boot_kernel()
+    if boot and boot != running:
+        installed = distro.kernel_installed_at(boot)
+        if installed is None:
+            return WARN, f"running kernel {running}, the next boot starts {boot}"
+        days = (time.time() - installed) / 86400
+        detail = f"running kernel {running}, {boot} installed {days:.0f} days ago"
+        return (FAIL if days >= cfg["reboot_fail_days"] else WARN), detail
+    needed, pkgs = distro.reboot_required()
+    if needed:
+        return WARN, "updated packages need a reboot" + (f" ({', '.join(pkgs[:5])}{', ...' if len(pkgs) > 5 else ''})"
+                                                        if pkgs else "")
+    if not boot:
+        return WARN, f"kernel {running}; can't tell which kernel boots next: no /boot/vmlinuz or /vmlinuz link"
     return OK, f"kernel {running}"
 
 
@@ -122,7 +181,29 @@ def check_nvme(cfg):
     return sev, ", ".join(notes)
 
 
+MOUNTS = "/proc/self/mounts"
+
+
+def root_fstype():
+    """What / is, or "" when the mount table can't be read: the last line for / (an early rootfs
+    line comes first on some systems)."""
+    kind = ""
+    try:
+        with open(MOUNTS) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) > 2 and parts[1] == "/":
+                    kind = parts[2]
+    except OSError:
+        pass
+    return kind
+
+
 def check_btrfs(cfg):
+    # first: btrfs-progs comes with Ubuntu's images whatever / is, and on ext4 its stats fail
+    kind = root_fstype()
+    if kind and kind != "btrfs":
+        return SKIP, f"/ is {kind}"
     if os.geteuid() != 0:
         return SKIP, "needs root"
     rc, out = run("btrfs", "device", "stats", "-c", "/")
@@ -143,6 +224,330 @@ def check_disk(cfg):
     if pct >= cfg["disk_warn_pct"]:
         return WARN, detail
     return OK, detail
+
+
+UNITS_SHOWN = 5
+
+
+def check_units(cfg):
+    """systemd units that failed and stayed failed: a job its timer ran that ended badly, a service
+    that gave up restarting. Nobody may be looking, so it would stay so. hb's own (hb-*) are left to
+    their own checks; health.units_ignore (globs) names others known to fail."""
+    rc, out = run("systemctl", "list-units", "--state=failed", "--no-legend", "--plain", "--all")
+    if rc == 127:
+        return SKIP, "no systemctl"
+    if rc != 0:
+        return SKIP, "systemd isn't running here"
+    names = [line.split()[0] for line in out.splitlines() if line.strip()]
+    failed = [n for n in names if not n.startswith("hb-")
+              and not any(fnmatch.fnmatchcase(n, g) for g in cfg["units_ignore"])]
+    if not failed:
+        left = len(names)
+        return OK, "none failed" + (f" ({left} left to hb's own checks or health.units_ignore)" if left else "")
+    shown = ", ".join(failed[:UNITS_SHOWN]) + (f" and {len(failed) - UNITS_SHOWN} more" if len(failed) > UNITS_SHOWN else "")
+    return WARN, f"failed: {shown} (systemctl status NAME; journalctl -u NAME)"
+
+
+# The web servers' enabled config, as Debian and Ubuntu lay it out and as Fedora and Amazon Linux do
+WEB_TOP = "/"                                # the tests' stand-in for /
+SECTIONS = {"directory", "directorymatch", "location", "locationmatch", "files", "filesmatch", "virtualhost"}
+LISTINGS_SHOWN = 3
+WEB_UNITS, UNIT_STATES = web.WEB_UNITS, web.UNIT_STATES
+
+
+def running(units):
+    """Whether systemd runs one of these units; True when it can't say (no systemctl, no systemd)."""
+    rc, out = run("systemctl", "is-active", *units)
+    states = out.split()
+    if rc == 127 or not states or not set(states) <= UNIT_STATES:
+        return True
+    return "active" in states or "reloading" in states
+
+
+def web_name(path):
+    return "/" + os.path.relpath(path, WEB_TOP)
+
+
+def apache_listings(items):
+    """[(file, line, folder or location)] where listings end up on (Indexes, +Indexes, All), when
+    mod_autoindex is loaded (it lists; without it, nothing does): items as web.Reader reads
+    them, includes where they stand. Options are resolved in order for each place, a place being
+    its whole chain of sections (a virtual host's /srv/shared isn't another's), as Apache merges
+    them: a later -Indexes, or a list without Indexes, turns it off again (Codex review 10 Dec)."""
+    state = {}                                      # place: where it was turned on, or None
+    loaded = os.path.exists(os.path.join(WEB_TOP, "etc/apache2/mods-enabled/autoindex.load"))
+    chain, hosts = [], 0                            # [(section kind, its argument)]; virtual hosts seen
+    for path, n, w in items:
+        first = w[0]
+        if first.startswith("<"):
+            m = re.fullmatch(r"<\s*(/?)\s*(\w+)\s*(.*?)>?", " ".join(w))
+            if m:
+                kind = m.group(2).lower()
+                if kind in SECTIONS:
+                    if m.group(1):
+                        for i in range(len(chain) - 1, -1, -1):   # close the latest of that kind
+                            if chain[i][0] == kind:
+                                del chain[i]
+                                break
+                    else:
+                        arg = m.group(3).strip().strip("\"'")
+                        if kind == "virtualhost":             # each block its own, however many share *:443
+                            hosts += 1                        # (Codex review 10 Dec, round 3)
+                            arg = f"{arg}#{hosts}"
+                        chain.append((kind, arg))
+            continue
+        if first.lower() == "loadmodule" and w[1:2] == ["autoindex_module"]:
+            loaded = True
+            continue
+        if first.lower() != "options":
+            continue
+        place = tuple(chain)
+        where = next((arg for kind, arg in reversed(chain) if kind != "virtualhost"), "")
+        opts = [o.lower() for o in w[1:]]
+        if all(not o.startswith(("+", "-")) for o in opts):   # a list: it replaces what was set
+            on = any(o in ("indexes", "all") for o in opts)
+        else:                                                 # + and -: they change it
+            on = state.get(place) is not None
+            for o in opts:
+                if o == "+indexes":
+                    on = True
+                elif o == "-indexes":
+                    on = False
+        if not on:
+            state[place] = None
+        elif state.get(place) is None:
+            state[place] = (web_name(path), n, where)
+    return [v for v in state.values() if v] if loaded else []
+
+
+def nginx_listings(items):
+    """[(file, line, location)] of nginx's autoindex on: items as web.Reader reads them, a
+    snippet's statements in the block that includes it."""
+    found, blocks = [], []
+    for path, n, end, w in items:
+        if end == "{":
+            blocks.append(w)
+        elif end == "}":
+            blocks = blocks[:-1]
+        elif w == ["autoindex", "on"]:
+            loc = next((b for b in reversed(blocks) if b[:1] == ["location"]), [])
+            found.append((web_name(path), n, " ".join(loc[1:])))
+    return found
+
+
+def check_listings(cfg):
+    """Folders a web server lists (Apache's Options Indexes with mod_autoindex, nginx's autoindex
+    on): a folder without an index page shows every file in it, the ones nobody linked to as well.
+    Only said, never changed: what a site lists is its owner's call. health.listings_allowed
+    (globs) names the folders, locations or files meant to list."""
+    readers = {"Apache": web.Reader("apache", WEB_TOP), "nginx": web.Reader("nginx", WEB_TOP)}   # includes in place
+    present = [k for k, r in readers.items() if r.found]                 # read or not (Codex 10 Dec)
+    if not present:
+        return SKIP, "no Apache or nginx config"
+    names = [k for k in present if running(WEB_UNITS[k])]          # a stopped one lists nothing
+    if not names:
+        return SKIP, f"{' and '.join(present)}: installed, not running"
+    apache = readers["Apache"].items if "Apache" in names else []
+    nginx = readers["nginx"].items if "nginx" in names else []
+    partial = [f"{k}: {readers[k].problem}" for k in names if readers[k].problem]
+    servers = " and ".join(names) + (" list" if len(names) > 1 else " lists")
+    every = apache_listings(apache) + nginx_listings(nginx)
+    allowed = lambda f: any(fnmatch.fnmatchcase(f[2], g) or fnmatch.fnmatchcase(f[0], g)   # noqa: E731
+                            for g in cfg["listings_allowed"])
+    found = [f for f in every if not allowed(f)]
+    cut = (f" (not read whole: {'; '.join(partial)})" if partial else "")   # a cut read isn't fine (Codex 10 Dec)
+    if not found:
+        n = len(every)
+        if partial:
+            return WARN, f"{servers} no folders in what was read{cut}"
+        return OK, f"{servers} no folders" + (f" ({n} allowed by health.listings_allowed)" if n else "")
+    shown = ", ".join(f"{p}:{n}" + (f" ({w})" if w else "") for p, n, w in found[:LISTINGS_SHOWN])
+    more = f" and {len(found) - LISTINGS_SHOWN} more" if len(found) > LISTINGS_SHOWN else ""
+    return WARN, (f"{servers} folders without an index page: {shown}{more} "
+                  f"(Options without Indexes, autoindex off; or health.listings_allowed){cut}")
+
+
+# --- mandatory access control: SELinux (Fedora, Amazon Linux) or AppArmor (Ubuntu, Debian) -----
+SYS = "/sys"                                 # the tests' stand-in
+MAC_LEVELS = ("off", "permissive", "enforcing")
+
+
+def mac_state():
+    """(which, level, detail): SELinux when its filesystem is there, else AppArmor when the kernel
+    has it on, else off."""
+    try:
+        with open(os.path.join(SYS, "fs/selinux/enforce")) as f:
+            on = f.read().strip() == "1"
+        return "SELinux", "enforcing" if on else "permissive", \
+            "SELinux enforcing" if on else "SELinux permissive: it logs what it would block, and blocks nothing"
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(SYS, "module/apparmor/parameters/enabled")) as f:
+            enabled = f.read().strip() == "Y"
+    except OSError:
+        enabled = False
+    if enabled:
+        try:
+            with open(os.path.join(SYS, "kernel/security/apparmor/profiles")) as f:
+                modes = [ln.rsplit("(", 1)[-1].rstrip(")\n") for ln in f if ln.strip()]
+        except OSError:                          # unknown, not enforcing (Codex review 10 Dec)
+            return "AppArmor", None, "AppArmor on, its profiles unread (root's to read: run with sudo)"
+        n = modes.count("enforce")
+        if n:
+            return "AppArmor", "enforcing", f"AppArmor on, {n} profile{'' if n == 1 else 's'} enforcing"
+        return "AppArmor", "permissive", f"AppArmor on, but no profile enforcing ({len(modes)} complaining or off)"
+    which = "SELinux" if distro.family() == distro.REDHAT else "AppArmor"
+    return which, "off", f"{which} off"
+
+
+def check_mac(cfg):
+    """SELinux or AppArmor as health.mac wants it: a process they confine can't reach past its
+    profile even when it's taken over. Only said: changing the mode needs a relabel and a reboot."""
+    want = cfg["mac"]
+    if want not in MAC_LEVELS:
+        return FAIL, f"health.mac {want!r}: one of {', '.join(MAC_LEVELS)}"
+    _, have, detail = mac_state()
+    if have is None:
+        return SKIP, detail
+    if MAC_LEVELS.index(have) >= MAC_LEVELS.index(want):
+        return OK, detail + (f" (health.mac accepts {want})" if want != "enforcing" else "")
+    return WARN, f"{detail}; health.mac wants {want} (or set it to {have} if that's on purpose)"
+
+
+# --- the release's end of support, and packages nothing updates ---------------------------------
+DISTRO_INFO = "/usr/share/distro-info"       # distro-info-data: Ubuntu's and Debian's dates
+APT_LISTS = "/var/lib/apt/lists"             # without them, apt calls every installed package obsolete
+OBSOLETE_SHOWN = 3
+
+
+def support_end():
+    """(name, end date, extra or "") of this release, or (name, None, why not)."""
+    osr = distro.os_release()
+    name = osr.get("PRETTY_NAME") or f"{osr.get('NAME', '?')} {osr.get('VERSION_ID', '')}".strip()
+    end = osr.get("SUPPORT_END", "")
+    if end:                                  # Fedora, Amazon Linux: in os-release itself
+        try:
+            return name, datetime.date.fromisoformat(end), ""
+        except ValueError:
+            return name, None, f"os-release's SUPPORT_END {end!r} isn't a date"
+    ident, version, codename = osr.get("ID", ""), osr.get("VERSION_ID", ""), osr.get("VERSION_CODENAME", "")
+    if ident not in ("ubuntu", "debian"):
+        return name, None, "os-release has no SUPPORT_END"
+    try:
+        with open(os.path.join(DISTRO_INFO, f"{ident}.csv"), newline="") as f:
+            rows = list(csv.DictReader(f))
+    except OSError:
+        return name, None, f"no {DISTRO_INFO}/{ident}.csv (sudo apt-get install distro-info-data)"
+    row = next((r for r in rows if (codename and r.get("series") == codename)
+                or (version and r.get("version", "").split()[0] == version)), None)
+    if row is None:
+        return name, None, f"{ident} {version or codename} isn't in {DISTRO_INFO}/{ident}.csv (an old distro-info-data?)"
+    # Ubuntu: standard support for servers, then paid ESM; Debian: security team, then free LTS
+    key, more, label = (("eol-server", "eol-esm", "with Ubuntu Pro") if ident == "ubuntu" else ("eol-lts", "", ""))
+    date = row.get(key) or row.get("eol") or ""
+    try:
+        end = datetime.date.fromisoformat(date)
+    except ValueError:
+        return name, None, f"{DISTRO_INFO}/{ident}.csv has no end date for it yet"
+    try:
+        extra = f"{datetime.date.fromisoformat(row.get(more) or ''):%d %b %Y} {label}" if more else ""
+    except ValueError:
+        extra = ""
+    return name, end, extra
+
+
+def obsolete_packages():
+    """Installed packages no enabled repository has (none get updates): (names, None), or (None,
+    why it can't say)."""
+    if distro.family() == distro.DEBIAN:
+        if not glob.glob(os.path.join(APT_LISTS, "*Packages*")):
+            return None, "apt has no package lists yet (sudo apt-get update)"
+        rc, out = run("apt", "list", "?obsolete", timeout=120)
+        names = [ln.split("/", 1)[0] for ln in out.splitlines() if "/" in ln]
+    else:
+        rc, out = run("dnf", "repoquery", "--extras", "-C", "-q", "--qf", "%{name}\n", timeout=120)
+        names = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    return (sorted(set(names)), None) if rc == 0 else (None, "the package tool couldn't say (no cached metadata?)")
+
+
+def check_release(cfg):
+    name, end, extra = support_end()
+    parts, sev = [], OK
+    if end is None:
+        parts.append(f"{name}: end of support unknown: {extra}")
+        sev = SKIP
+    else:
+        days = (end - datetime.date.today()).days
+        later = f" ({extra})" if extra else ""
+        if days < 0:
+            sev = FAIL
+            parts.append(f"{name}: support ended {end:%d %b %Y}{later}: no security updates; upgrade the release")
+        elif days <= cfg["release_warn_days"]:
+            sev = WARN
+            parts.append(f"{name}: support ends {end:%d %b %Y}, in {days} days{later}: plan the release upgrade")
+        else:
+            parts.append(f"{name}: supported until {end:%d %b %Y}{later}")
+    names, why = obsolete_packages()
+    if why:
+        parts.append(f"packages not checked: {why}")
+    if names:
+        left = [n for n in names if not any(fnmatch.fnmatchcase(n, g) for g in cfg["obsolete_allowed"])]
+        if left:
+            sev = max(sev, WARN)
+            more = f" and {len(left) - OBSOLETE_SHOWN} more" if len(left) > OBSOLETE_SHOWN else ""
+            parts.append(f"{len(left)} installed package{'' if len(left) == 1 else 's'} no repository updates: "
+                         f"{', '.join(left[:OBSOLETE_SHOWN])}{more} (remove them, or health.obsolete_allowed)")
+    return sev, "; ".join(parts)
+
+
+OOM_HOURS = 24
+KILLED = re.compile(r"^(\d+)(?:\.\d+)?\s+\S+\s+kernel:\s+(Memory cgroup out of memory|Out of memory"
+                    r"(?: \(oom_kill_allocating_task\))?): Killed process \d+ "
+                    r"\((.*?)\).*?anon-rss:(\d+)kB.*?UID:(\d+)")
+
+
+def user_of(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"uid {uid}"
+
+
+def check_oom(cfg):
+    """The box ran out of memory in the last OOM_HOURS: the kernel killed processes to go on, and
+    which it picks isn't up to you (a database, the pod network). Kills within a container's own
+    memory limit are counted, not warned about (the k8s check judges pods)."""
+    rc, out = run("journalctl", "_TRANSPORT=kernel", "--since", f"-{OOM_HOURS}h", "-o", "short-unix",
+                  "--no-pager", "-q", timeout=60)
+    if rc == 127:
+        return SKIP, "no journalctl"
+    if rc == 0 and not out.strip():         # nothing, or nothing it may read: every boot logs kernel lines
+        rc, out = run("journalctl", "_TRANSPORT=kernel", "-n", "1", "-q", "-o", "cat", "--no-pager", timeout=60)
+        rc = rc or (0 if out.strip() else 1)
+        out = ""
+    if rc != 0:
+        return SKIP, "can't read the kernel's log (run with sudo)"
+    box, limited = [], 0
+    for line in out.splitlines():
+        m = KILLED.match(line)
+        if not m:
+            continue
+        if m.group(2).startswith("Memory cgroup"):
+            limited += 1
+            continue
+        box.append((int(m.group(1)), m.group(3), int(m.group(4)), int(m.group(5))))
+    note = f" ({limited} killed within a container's own memory limit)" if limited else ""
+    if not box:
+        return OK, f"the box hasn't run out of memory in {OOM_HOURS} h{note}"
+    at = lambda t: datetime.datetime.fromtimestamp(t).strftime("%d %b %H:%M")   # noqa: E731
+    first, last = box[0][0], box[-1][0]
+    when = at(first) + (f"-{at(last)[-5:]}" if at(last)[:6] == at(first)[:6] and last != first
+                        else f" to {at(last)}" if last != first else "")
+    _, name, kb, uid = max(box, key=lambda k: k[2])
+    return WARN, (f"the box ran out of memory {when}: the kernel killed {len(box)} "
+                  f"process{'' if len(box) == 1 else 'es'}, the biggest {name} ({user_of(uid)}, {kb / 2**20:.1f} GB)"
+                  f"{note} (journalctl -k)")
 
 
 def check_mounts(cfg):
@@ -219,6 +624,13 @@ def not_ready_since(obj):
     return stamp(cond.get("lastTransitionTime")) if cond else stamp(meta.get("creationTimestamp"))
 
 
+def since_text(ts, now):
+    """When something started: 13:43 today, 29 Nov 13:43 before (a fail days old shouldn't read as
+    this afternoon's)."""
+    t = datetime.datetime.fromtimestamp(ts)
+    return f"{t:%H:%M}" if t.date() == datetime.datetime.fromtimestamp(now).date() else f"{t:%d %b %H:%M}"
+
+
 def node_states(nodes, now, grace):
     """([Nodes down past the grace], [notes]). A Node no kubelet has ever reported for (one made
     ahead of a machine's launch) is hb machines' to judge; a cordon is only a note; a Node not
@@ -235,7 +647,7 @@ def node_states(nodes, now, grace):
                 notes.append(f"node {name} cordoned")
             continue
         since = not_ready_since(n)
-        at = f" since {datetime.datetime.fromtimestamp(since):%H:%M}" if since else ""
+        at = f" since {since_text(since, now)}" if since else ""
         if since and now - since < grace:
             notes.append(f"node {name} not Ready{at}")
         else:
@@ -443,6 +855,11 @@ CHECKS = [
     ("nvme", check_nvme),
     ("btrfs", check_btrfs),
     ("disk", check_disk),
+    ("units", check_units),
+    ("release", check_release),
+    ("mac", check_mac),
+    ("memory", check_oom),
+    ("listings", check_listings),
     ("mounts", check_mounts),
     ("containers", check_containers),
     ("k8s", check_k8s),
